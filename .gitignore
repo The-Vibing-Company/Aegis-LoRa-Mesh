@@ -1,0 +1,13 @@
+/target/
+/.venv/
+__pycache__/
+*.py[cod]
+/.aegis-local/
+/host/*.egg-info/
+/dist/
+*.uf2
+*.elf
+/web/node_modules/
+/web/dist/
+/host/aegis_host/web_assets/
+/host/aegis_host/firmware_assets/

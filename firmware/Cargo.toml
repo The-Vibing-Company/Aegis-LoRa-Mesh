@@ -1,0 +1,33 @@
+[package]
+name = "aegis-firmware"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+radio = ["dep:lora-phy", "dep:embedded-hal-bus", "embedded-hal-bus/async"]
+
+[dependencies]
+aegis-crypto = { path = "../crates/aegis-crypto" }
+aegis-proto = { path = "../crates/aegis-proto" }
+aegis-vault = { path = "../crates/aegis-vault" }
+aegis-node = { path = "../crates/aegis-node" }
+
+embassy-rp = { version = "0.10.0", features = ["rp235xa", "time-driver", "critical-section-impl", "unstable-pac"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread"] }
+embassy-time = "0.5.1"
+embassy-sync = "0.8.0"
+embassy-usb = "0.6.0"
+embassy-futures = "0.1"
+embedded-hal-async = "1.0"
+embedded-hal-bus = { version = "0.2", optional = true }
+sequential-storage = { version = "8.0.1", features = ["heapless"] }
+lora-phy = { git = "https://github.com/lora-rs/lora-rs", rev = "8a7851f775596cd2b1c3075f6c02836cd3d7c6e8", optional = true }
+heapless = "0.8"
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde-json-core = "0.6"
+static_cell = "2.1"
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+panic-probe = "1"
+zeroize = { version = "1", default-features = false }

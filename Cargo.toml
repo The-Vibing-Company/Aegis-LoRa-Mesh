@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "crates/aegis-crypto",
+    "crates/aegis-proto",
+    "crates/aegis-vault",
+    "crates/aegis-node",
+    "firmware",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+debug = true
+lto = true
+codegen-units = 1

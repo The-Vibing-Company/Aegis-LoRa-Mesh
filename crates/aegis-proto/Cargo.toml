@@ -1,0 +1,12 @@
+[package]
+name = "aegis-proto"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aegis-crypto = { path = "../aegis-crypto" }
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+chacha20poly1305 = { version = "0.10.1", default-features = false }
+heapless = "0.8"
+subtle = { version = "2", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["derive"] }

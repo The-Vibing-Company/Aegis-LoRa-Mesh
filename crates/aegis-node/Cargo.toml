@@ -1,0 +1,12 @@
+[package]
+name = "aegis-node"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aegis-crypto = { path = "../aegis-crypto" }
+aegis-proto = { path = "../aegis-proto" }
+aegis-vault = { path = "../aegis-vault" }
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+heapless = "0.8"
+zeroize = { version = "1", default-features = false, features = ["derive"] }

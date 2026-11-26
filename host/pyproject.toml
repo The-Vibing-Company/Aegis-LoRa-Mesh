@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis_host"
+version = "0.1.0"
+description = "Thin zero-key host CLI, TUI, pairing, and RP2350 UF2 tooling for AEGIS-LoRa"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+serial = ["pyserial>=3.5"]
+qr = ["pillow>=10.0", "zxing-cpp>=2.2"]
+all = ["aegis_host[serial,qr]"]
+
+[project.scripts]
+aegis = "aegis_host.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["aegis_host*"]
