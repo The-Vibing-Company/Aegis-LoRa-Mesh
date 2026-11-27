@@ -21,6 +21,8 @@ if _HOST_ROOT not in sys.path:
 from aegis_host.api import AegisApiClient
 from aegis_host.api_server import AegisApiServer, BoardRegistry
 from aegis_host.chat_cli import ChatCliController, run_chat_plain
+from aegis_host.pairing import encode_aegis1_record
+from aegis_host.qr_term import encode_qr_matrix, render_qr_terminal
 from aegis_host.serial_link import (
     DiscoveredPort,
     PortBusyError,
@@ -340,6 +342,49 @@ class TestEndToEndIntegration(unittest.TestCase):
                 registry.close_all()
                 thr_a.join(timeout=2.0)
                 thr_b.join(timeout=2.0)
+
+    def test_terminal_qr_encoder_and_cli_pair_qr(self) -> None:
+        confirm_raw = bytes([0x03, 0x02]) + (b"\x11" * 32) + bytes([0x01]) + (b"\x22" * 32)
+        confirm_rec = encode_aegis1_record(confirm_raw)
+        mat_small = encode_qr_matrix(confirm_rec)
+        self.assertGreaterEqual(len(mat_small), 33)
+        rendered = render_qr_terminal(confirm_rec)
+        self.assertIn("█", rendered)
+
+        chunk_payload = "AEGIS-CHUNK:1/4:" + ("A" * 440)
+        mat_large = encode_qr_matrix(chunk_payload)
+        self.assertGreaterEqual(len(mat_large), 69)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            sock_path = tmp_dir / "aegisd.sock"
+            tok_path = tmp_dir / "api.token"
+            link_a, thr_a, _ = _mock_aegis_board("alice", provisioned=True, unlocked=True)
+            registry = BoardRegistry()
+            registry.add_board("alice_id", link_a, port="/dev/ttyACM0", realpath="/dev/ttyACM0", label="alice")
+            server = AegisApiServer(registry, socket_path=sock_path, token_file=tok_path, auto_hotplug=False)
+            server.start()
+            try:
+                client = AegisApiClient(socket_path=sock_path, token_file=tok_path)
+                ctrl = ChatCliController(client, initial_board="alice_id")
+                ctrl.bootstrap()
+                qr_out = ctrl.execute_line(f"/pair qr {confirm_rec}")
+                self.assertIn("AEGIS1 Pairing QR", qr_out)
+                self.assertIn("▀", qr_out)
+                offer_qr_out = ctrl.execute_line("/pair offer --qr")
+                self.assertIn("Pairing Offer QR", offer_qr_out)
+
+                ren_out = ctrl.execute_line("/rename Field Beacon Alpha")
+                self.assertIn("Renamed board alice_id to 'Field Beacon Alpha'", ren_out)
+                self.assertEqual(ctrl.board_display_name("alice_id"), "Field Beacon Alpha")
+                rst_out = ctrl.execute_line("/rename --reset")
+                self.assertIn("Renamed board alice_id", rst_out)
+                upd_out = ctrl.execute_line("/update status")
+                self.assertIn("Self-update:", upd_out)
+            finally:
+                server.shutdown()
+                registry.close_all()
+                thr_a.join(timeout=2.0)
 
 
 if __name__ == "__main__":

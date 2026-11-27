@@ -1,0 +1,2460 @@
+==> crates/aegis-crypto/src/csprng.rs <==
+use rand_chacha::ChaCha20Rng;
+use rand_core::{CryptoRng, RngCore, SeedableRng};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::CryptoError;
+
+/// Fail-closed CSPRNG pool backed by ChaCha20Rng and seeded from hardware TRNG.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct EntropyPool {
+    #[zeroize(skip)]
+    rng: ChaCha20Rng,
+    state_mix: [u8; 32],
+    seeded: bool,
+    faulted: bool,
+    draws_since_reseed: u32,
+}
+
+impl EntropyPool {
+    /// Creates an unseeded, fail-closed entropy pool.
+    pub fn new_unseeded() -> Self {
+        Self {
+            rng: ChaCha20Rng::from_seed([0u8; 32]),
+            state_mix: [0u8; 32],
+            seeded: false,
+            faulted: false,
+            draws_since_reseed: 0,
+        }
+    }
+
+    /// Seeds or reseeds the pool from a 32-byte hardware TRNG sample.
+    /// Rejects all-zero inputs as a hardware entropy fault.
+    pub fn reseed(&mut self, trng_seed: &[u8; 32]) -> Result<(), CryptoError> {
+        if trng_seed.iter().all(|&b| b == 0) {
+            self.mark_faulted();
+            return Err(CryptoError::RngFaulted);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"AEGIS-CSPRNG-RESEED-v2");
+        if self.seeded {
+            let mut prev = [0u8; 32];
+            self.rng.fill_bytes(&mut prev);
+            hasher.update(prev);
+            prev.zeroize();
+            hasher.update(self.state_mix);
+        }
+        hasher.update(trng_seed);
+        let mixed: [u8; 32] = hasher.finalize().into();
+        self.state_mix = mixed;
+        self.rng = ChaCha20Rng::from_seed(mixed);
+        self.seeded = true;
+        self.faulted = false;
+        self.draws_since_reseed = 0;
+        Ok(())
+    }
+
+    /// Marks the pool faulted and scrubs internal mixing state.
+    pub fn mark_faulted(&mut self) {
+        self.faulted = true;
+        self.seeded = false;
+        self.state_mix.zeroize();
+        self.rng = ChaCha20Rng::from_seed([0u8; 32]);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.seeded && !self.faulted
+    }
+
+    pub fn needs_reseed(&self) -> bool {
+        !self.seeded || self.draws_since_reseed >= 512
+    }
+
+    pub fn fill_bytes_checked(&mut self, dest: &mut [u8]) -> Result<(), CryptoError> {
+        if self.faulted {
+            return Err(CryptoError::RngFaulted);
+        }
+        if !self.seeded {
+            return Err(CryptoError::RngNotSeeded);
+        }
+        self.rng.fill_bytes(dest);
+        self.draws_since_reseed = self.draws_since_reseed.saturating_add(1);
+        Ok(())
+    }
+}
+
+impl RngCore for EntropyPool {
+    fn next_u32(&mut self) -> u32 {
+        assert!(self.is_ready(), "EntropyPool used before seeding or after fault");
+        self.draws_since_reseed = self.draws_since_reseed.saturating_add(1);
+        self.rng.next_u32()
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        assert!(self.is_ready(), "EntropyPool used before seeding or after fault");
+        self.draws_since_reseed = self.draws_since_reseed.saturating_add(1);
+        self.rng.next_u64()
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        assert!(self.is_ready(), "EntropyPool used before seeding or after fault");
+        self.draws_since_reseed = self.draws_since_reseed.saturating_add(1);
+        self.rng.fill_bytes(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        if !self.is_ready() {
+            return Err(rand_core::Error::from(core::num::NonZeroU32::new(1).unwrap()));
+        }
+        self.draws_since_reseed = self.draws_since_reseed.saturating_add(1);
+        self.rng.try_fill_bytes(dest)
+    }
+}
+
+impl CryptoRng for EntropyPool {}
+
+==> crates/aegis-crypto/src/kdf.rs <==
+use argon2::{Algorithm, Argon2, Block, Params, Version};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
+
+use crate::CryptoError;
+
+pub type HmacSha256 = Hmac<Sha256>;
+
+/// Argon2id parameters tuned for RP2350 SRAM (64 KiB workspace, 4 passes, 1 lane).
+pub const ARGON2_M_COST_KIB: u32 = 64;
+pub const ARGON2_T_COST: u32 = 4;
+pub const ARGON2_P_COST: u32 = 1;
+pub const ARGON2_BLOCKS: usize = ARGON2_M_COST_KIB as usize;
+
+/// Constant-time byte slice equality.
+#[inline]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.ct_eq(b).into()
+}
+
+/// Domain-separated HKDF-SHA256 extraction + expansion.
+pub fn hkdf_sha256<const N: usize>(
+    salt: Option<&[u8]>,
+    ikm: &[u8],
+    info: &[u8],
+) -> Result<[u8; N], CryptoError> {
+    let hk = Hkdf::<Sha256>::new(salt, ikm);
+    let mut out = [0u8; N];
+    hk.expand(info, &mut out).map_err(|_| CryptoError::KdfFailed)?;
+    Ok(out)
+}
+
+/// HMAC-SHA256 over multiple ordered chunks.
+pub fn hmac_sha256_chunks(key: &[u8], chunks: &[&[u8]]) -> Result<[u8; 32], CryptoError> {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).map_err(|_| CryptoError::InvalidKey)?;
+    for chunk in chunks {
+        mac.update(chunk);
+    }
+    Ok(mac.finalize().into_bytes().into())
+}
+
+/// Keyed BLAKE3 PRF over multiple ordered chunks.
+pub fn blake3_keyed_chunks(key: &[u8; 32], chunks: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Unkeyed BLAKE3 digest over ordered chunks.
+pub fn blake3_hash_chunks(chunks: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Derives a 32-byte Key Encryption Key using zero-heap Argon2id bound to `salt` and `chip_uid`.
+#[inline(never)]
+pub fn derive_vault_kek(
+    pin: &[u8],
+    salt: &[u8; 32],
+    chip_uid: &[u8; 8],
+) -> Result<[u8; 32], CryptoError> {
+    let mut bound_salt = [0u8; 40];
+    bound_salt[..32].copy_from_slice(salt);
+    bound_salt[32..].copy_from_slice(chip_uid);
+
+    let params = Params::new(ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST, Some(32))
+        .map_err(|_| CryptoError::KdfFailed)?;
+    let ctx = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut blocks = [Block::default(); ARGON2_BLOCKS];
+    let mut out = [0u8; 32];
+    let res = ctx.hash_password_into_with_memory(pin, &bound_salt, &mut out, &mut blocks);
+    for blk in &mut blocks {
+        blk.zeroize();
+    }
+    bound_salt.zeroize();
+    res.map_err(|_| CryptoError::KdfFailed)?;
+    Ok(out)
+}
+
+/// Derives the constant-time duress PIN verifier bound to the same salt and chip UID.
+pub fn derive_duress_verifier(
+    duress_pin: &[u8],
+    salt: &[u8; 32],
+    chip_uid: &[u8; 8],
+) -> Result<[u8; 32], CryptoError> {
+    let mut duress_salt = [0u8; 32];
+    let mut h = Sha256::new();
+    h.update(b"AEGIS-DURESS-SALT-v1");
+    h.update(salt);
+    duress_salt.copy_from_slice(&h.finalize());
+    let mut kek = derive_vault_kek(duress_pin, &duress_salt, chip_uid)?;
+    let verifier = blake3_keyed_chunks(&kek, &[b"AEGIS-DURESS-VERIFY-v1", chip_uid]);
+    kek.zeroize();
+    duress_salt.zeroize();
+    Ok(verifier)
+}
+
+==> crates/aegis-crypto/src/lib.rs <==
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Clean-room `no_std` cryptographic core for AEGIS-LoRa.
+//!
+//! Provides:
+//! - Hardware-seeded `ChaCha20Rng` CSPRNG pool (`csprng`)
+//! - Domain-separated HKDF-SHA256, BLAKE3 PRF, and zero-heap Argon2id (`kdf`)
+//! - Hybrid post-quantum ML-KEM-768 + X25519 + Ed25519 in-person pairing (`pairing`)
+//! - Signal-style header-encrypted Double Ratchet with one-time routing tags (`ratchet`)
+
+pub mod csprng;
+pub mod kdf;
+pub mod pairing;
+pub mod ratchet;
+
+pub use ed25519_dalek::SigningKey;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CryptoError {
+    RngNotSeeded,
+    RngFaulted,
+    InvalidKey,
+    NonContributorySharedSecret,
+    InvalidFormat,
+    InvalidVersion,
+    InvalidSignature,
+    InvalidMac,
+    DecryptionFailed,
+    KdfFailed,
+    BufferTooSmall,
+    ReplayOrUnknownTag,
+    TooManySkippedMessages,
+}
+
+==> crates/aegis-crypto/src/pairing.rs <==
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use heapless::{String, Vec};
+use ml_kem::{
+    kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey},
+    Ciphertext, EncodedSizeUser, KemCore, MlKem768, MlKem768Params,
+};
+use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::{
+    csprng::EntropyPool,
+    kdf::{ct_eq, hkdf_sha256, hmac_sha256_chunks},
+    CryptoError,
+};
+
+pub const PAIRING_VERSION: u8 = 2;
+pub const RECORD_OFFER: u8 = 0x01;
+pub const RECORD_RESPONSE: u8 = 0x02;
+pub const RECORD_CONFIRM: u8 = 0x03;
+
+pub const MLKEM_EK_LEN: usize = 1184;
+pub const MLKEM_CT_LEN: usize = 1088;
+pub const OFFER_LEN: usize = 2 + 32 + 32 + MLKEM_EK_LEN + 32; // 1282
+pub const RESPONSE_CORE_LEN: usize = 2 + 32 + 32 + MLKEM_CT_LEN + 32; // 1186
+pub const RESPONSE_LEN: usize = RESPONSE_CORE_LEN + 64; // 1250
+pub const CONFIRM_LEN: usize = 2 + 32 + 1 + 32; // 67
+
+pub const AEGIS_PREFIX: &str = "AEGIS1:";
+/// Max unpadded base64url length for 1282-byte Offer = ceil(1282 * 4 / 3) = 1710 + 7 prefix = 1717
+pub const MAX_AEGIS_TEXT_LEN: usize = 1792;
+
+/// 256-word unambiguous phonetic wordlist for 6-word spoken SAS verification (48 bits).
+const SAS_WORDS: [&str; 256] = [
+    "acorn", "adobe", "agate", "alder", "amber", "anchor", "anise", "anvil",
+    "apron", "arbor", "arrow", "aspen", "atlas", "audio", "augur", "azure",
+    "bacon", "badge", "balsa", "bamboo", "banjo", "barge", "basil", "basin",
+    "beacon", "beech", "berry", "bevel", "birch", "bison", "blade", "blaze",
+    "bloom", "bluff", "board", "boulder", "brace", "braid", "brass", "breeze",
+    "brick", "briar", "brine", "brook", "brush", "bugle", "cabin", "cable",
+    "cairn", "camel", "canal", "canoe", "canyon", "caper", "cargo", "carve",
+    "cedar", "chalk", "champ", "chart", "chase", "chest", "chime", "chord",
+    "cider", "cinder", "citron", "civic", "clamp", "clasp", "clear", "cliff",
+    "cloak", "clock", "cloud", "clover", "coach", "coast", "cobra", "cobalt",
+    "comet", "coral", "cornet", "cough", "covey", "craft", "crane", "crate",
+    "creek", "crest", "crisp", "crown", "crypt", "cubic", "curry", "curve",
+    "cycle", "cypress", "dagger", "daisy", "dance", "datum", "dawn", "delta",
+    "depot", "derby", "desert", "dial", "diode", "disco", "diver", "dock",
+    "dolphin", "domain", "donor", "draft", "drake", "drift", "drill", "drone",
+    "druid", "dune", "duvet", "eagle", "earth", "easel", "ebony", "echo",
+    "eddy", "elder", "ember", "emerald", "enamel", "epoch", "equal", "equip",
+    "ermine", "etch", "event", "ever", "exile", "fable", "facet", "falcon",
+    "farad", "feast", "fern", "ferry", "fiber", "field", "finch", "fjord",
+    "flame", "flank", "flare", "flask", "flint", "float", "flock", "flora",
+    "flute", "focus", "forge", "fort", "fossil", "foster", "fountain", "frame",
+    "frost", "fudge", "fuel", "funnel", "fusion", "gable", "gale", "galley",
+    "gamma", "garden", "garnet", "gauge", "gavel", "gazebo", "gecko", "geyser",
+    "giant", "ginger", "glade", "glass", "gleam", "glide", "globe", "gloom",
+    "glove", "gnome", "gold", "gorge", "grain", "grand", "granite", "grape",
+    "graph", "gravel", "green", "grid", "grit", "grove", "guard", "guide",
+    "guild", "gully", "gusto", "habit", "halo", "harbor", "harp", "haven",
+    "hawk", "hazel", "hearth", "heath", "helix", "helm", "heron", "hickory",
+    "hill", "hinge", "hobby", "hollow", "holly", "honey", "horizon", "horn",
+    "hound", "hover", "humble", "humor", "huron", "husky", "hydra", "hyena",
+    "iceberg", "icicle", "ideal", "igloo", "image", "impala", "index", "indigo",
+    "infix", "ingot", "inlet", "inner", "input", "iron", "island", "ivory",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingOffer {
+    pub ed25519_pub: [u8; 32],
+    pub x25519_pub: [u8; 32],
+    pub mlkem_ek: [u8; MLKEM_EK_LEN],
+    pub nonce: [u8; 32],
+}
+
+impl PairingOffer {
+    pub fn to_bytes(&self) -> [u8; OFFER_LEN] {
+        let mut out = [0u8; OFFER_LEN];
+        out[0] = RECORD_OFFER;
+        out[1] = PAIRING_VERSION;
+        out[2..34].copy_from_slice(&self.ed25519_pub);
+        out[34..66].copy_from_slice(&self.x25519_pub);
+        out[66..66 + MLKEM_EK_LEN].copy_from_slice(&self.mlkem_ek);
+        out[66 + MLKEM_EK_LEN..].copy_from_slice(&self.nonce);
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, CryptoError> {
+        if raw.len() != OFFER_LEN {
+            return Err(CryptoError::InvalidFormat);
+        }
+        if raw[0] != RECORD_OFFER {
+            return Err(CryptoError::InvalidFormat);
+        }
+        if raw[1] != PAIRING_VERSION {
+            return Err(CryptoError::InvalidVersion);
+        }
+        let mut ed25519_pub = [0u8; 32];
+        let mut x25519_pub = [0u8; 32];
+        let mut mlkem_ek = [0u8; MLKEM_EK_LEN];
+        let mut nonce = [0u8; 32];
+        ed25519_pub.copy_from_slice(&raw[2..34]);
+        x25519_pub.copy_from_slice(&raw[34..66]);
+        mlkem_ek.copy_from_slice(&raw[66..66 + MLKEM_EK_LEN]);
+        nonce.copy_from_slice(&raw[66 + MLKEM_EK_LEN..]);
+        VerifyingKey::from_bytes(&ed25519_pub).map_err(|_| CryptoError::InvalidKey)?;
+        Ok(Self {
+            ed25519_pub,
+            x25519_pub,
+            mlkem_ek,
+            nonce,
+        })
+    }
+
+    pub fn to_aegis_string(&self) -> Result<String<MAX_AEGIS_TEXT_LEN>, CryptoError> {
+        encode_aegis1(&self.to_bytes())
+    }
+
+    pub fn from_aegis_string(s: &str) -> Result<Self, CryptoError> {
+        let raw = decode_aegis1::<OFFER_LEN>(s)?;
+        Self::from_bytes(&raw)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingResponse {
+    pub ed25519_pub: [u8; 32],
+    pub x25519_pub: [u8; 32],
+    pub mlkem_ct: [u8; MLKEM_CT_LEN],
+    pub nonce: [u8; 32],
+    pub sig: [u8; 64],
+}
+
+impl PairingResponse {
+    pub fn core_bytes(&self) -> [u8; RESPONSE_CORE_LEN] {
+        let mut out = [0u8; RESPONSE_CORE_LEN];
+        out[0] = RECORD_RESPONSE;
+        out[1] = PAIRING_VERSION;
+        out[2..34].copy_from_slice(&self.ed25519_pub);
+        out[34..66].copy_from_slice(&self.x25519_pub);
+        out[66..66 + MLKEM_CT_LEN].copy_from_slice(&self.mlkem_ct);
+        out[66 + MLKEM_CT_LEN..].copy_from_slice(&self.nonce);
+        out
+    }
+
+    pub fn to_bytes(&self) -> [u8; RESPONSE_LEN] {
+        let mut out = [0u8; RESPONSE_LEN];
+        out[..RESPONSE_CORE_LEN].copy_from_slice(&self.core_bytes());
+        out[RESPONSE_CORE_LEN..].copy_from_slice(&self.sig);
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, CryptoError> {
+        if raw.len() != RESPONSE_LEN {
+            return Err(CryptoError::InvalidFormat);
+        }
+        if raw[0] != RECORD_RESPONSE {
+            return Err(CryptoError::InvalidFormat);
+        }
+        if raw[1] != PAIRING_VERSION {
+            return Err(CryptoError::InvalidVersion);
+        }
+        let mut ed25519_pub = [0u8; 32];
+        let mut x25519_pub = [0u8; 32];
+        let mut mlkem_ct = [0u8; MLKEM_CT_LEN];
+        let mut nonce = [0u8; 32];
+        let mut sig = [0u8; 64];
+        ed25519_pub.copy_from_slice(&raw[2..34]);
+        x25519_pub.copy_from_slice(&raw[34..66]);
+        mlkem_ct.copy_from_slice(&raw[66..66 + MLKEM_CT_LEN]);
+        nonce.copy_from_slice(&raw[66 + MLKEM_CT_LEN..RESPONSE_CORE_LEN]);
+        sig.copy_from_slice(&raw[RESPONSE_CORE_LEN..]);
+        VerifyingKey::from_bytes(&ed25519_pub).map_err(|_| CryptoError::InvalidKey)?;
+        Ok(Self {
+            ed25519_pub,
+            x25519_pub,
+            mlkem_ct,
+            nonce,
+            sig,
+        })
+    }
+
+    pub fn to_aegis_string(&self) -> Result<String<MAX_AEGIS_TEXT_LEN>, CryptoError> {
+        encode_aegis1(&self.to_bytes())
+    }
+
+    pub fn from_aegis_string(s: &str) -> Result<Self, CryptoError> {
+        let raw = decode_aegis1::<RESPONSE_LEN>(s)?;
+        Self::from_bytes(&raw)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingConfirm {
+    pub transcript: [u8; 32],
+    pub role: u8,
+    pub mac: [u8; 32],
+}
+
+impl PairingConfirm {
+    pub fn to_bytes(&self) -> [u8; CONFIRM_LEN] {
+        let mut out = [0u8; CONFIRM_LEN];
+        out[0] = RECORD_CONFIRM;
+        out[1] = PAIRING_VERSION;
+        out[2..34].copy_from_slice(&self.transcript);
+        out[34] = self.role;
+        out[35..67].copy_from_slice(&self.mac);
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, CryptoError> {
+        if raw.len() != CONFIRM_LEN {
+            return Err(CryptoError::InvalidFormat);
+        }
+        if raw[0] != RECORD_CONFIRM {
+            return Err(CryptoError::InvalidFormat);
+        }
+        if raw[1] != PAIRING_VERSION {
+            return Err(CryptoError::InvalidVersion);
+        }
+        if raw[34] > 1 {
+            return Err(CryptoError::InvalidFormat);
+        }
+        let mut transcript = [0u8; 32];
+        let mut mac = [0u8; 32];
+        transcript.copy_from_slice(&raw[2..34]);
+        mac.copy_from_slice(&raw[35..67]);
+        Ok(Self {
+            transcript,
+            role: raw[34],
+            mac,
+        })
+    }
+
+    pub fn to_aegis_string(&self) -> Result<String<MAX_AEGIS_TEXT_LEN>, CryptoError> {
+        encode_aegis1(&self.to_bytes())
+    }
+
+    pub fn from_aegis_string(s: &str) -> Result<Self, CryptoError> {
+        let raw = decode_aegis1::<CONFIRM_LEN>(s)?;
+        Self::from_bytes(&raw)
+    }
+}
+
+/// Outputs of a verified hybrid ML-KEM-768 + X25519 + Ed25519 pairing ceremony.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PairingOutcome {
+    pub peer_ed25519_pub: [u8; 32],
+    pub transcript: [u8; 32],
+    pub root_key_0: [u8; 32],
+    pub hk_send: [u8; 32],
+    pub hk_recv: [u8; 32],
+    pub nhk_send: [u8; 32],
+    pub nhk_recv: [u8; 32],
+    pub initial_dh_priv: [u8; 32],
+    pub initial_dh_remote: [u8; 32],
+    pub is_initiator: bool,
+    #[zeroize(skip)]
+    pub sas_words: [&'static str; 6],
+}
+
+impl PairingOutcome {
+    /// Returns the first 16 hex characters of the transcript hash.
+    pub fn fingerprint_hex(&self) -> String<16> {
+        bytes_to_hex16(&self.transcript)
+    }
+}
+
+/// Initiator state (generates Offer, awaits Response + Confirm).
+#[derive(ZeroizeOnDrop)]
+pub struct InitiatorPairing {
+    offer: PairingOfferBytes,
+    x25519_priv: [u8; 32],
+    mlkem_dk: DecapsulationKey<MlKem768Params>,
+    confirm_key: [u8; 32],
+    local_confirm: Option<ConfirmBytes>,
+    pending_outcome: Option<PairingOutcome>,
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct PairingOfferBytes([u8; OFFER_LEN]);
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct ConfirmBytes([u8; CONFIRM_LEN]);
+
+impl InitiatorPairing {
+    pub fn start(
+        signing_key: &SigningKey,
+        rng: &mut EntropyPool,
+    ) -> Result<(Self, PairingOffer), CryptoError> {
+        if !rng.is_ready() {
+            return Err(CryptoError::RngNotSeeded);
+        }
+        let mut x_priv = [0u8; 32];
+        let mut nonce = [0u8; 32];
+        rng.fill_bytes_checked(&mut x_priv)?;
+        rng.fill_bytes_checked(&mut nonce)?;
+
+        let x_secret = X25519Secret::from(x_priv);
+        let x_pub = X25519PublicKey::from(&x_secret);
+
+        let (mlkem_dk, mlkem_ek) = MlKem768::generate(rng);
+        let ek_encoded = mlkem_ek.as_bytes();
+        let mut ek_bytes = [0u8; MLKEM_EK_LEN];
+        ek_bytes.copy_from_slice(ek_encoded.as_slice());
+
+        let offer = PairingOffer {
+            ed25519_pub: signing_key.verifying_key().to_bytes(),
+            x25519_pub: x_pub.to_bytes(),
+            mlkem_ek: ek_bytes,
+            nonce,
+        };
+        let offer_raw = offer.to_bytes();
+
+        Ok((
+            Self {
+                offer: PairingOfferBytes(offer_raw),
+                x25519_priv: x_priv,
+                mlkem_dk,
+                confirm_key: [0u8; 32],
+                local_confirm: None,
+                pending_outcome: None,
+            },
+            offer,
+        ))
+    }
+
+    pub fn offer(&self) -> Result<PairingOffer, CryptoError> {
+        PairingOffer::from_bytes(&self.offer.0)
+    }
+
+    /// Processes the responder's Response, computes hybrid IKM, SAS words, and Confirmation record.
+    pub fn process_response(
+        &mut self,
+        resp: &PairingResponse,
+    ) -> Result<(PairingConfirm, [&'static str; 6], String<16>), CryptoError> {
+        let offer = PairingOffer::from_bytes(&self.offer.0)?;
+        if ct_eq(&resp.ed25519_pub, &offer.ed25519_pub) {
+            return Err(CryptoError::InvalidKey);
+        }
+
+        let transcript = compute_transcript(&self.offer.0, &resp.core_bytes());
+        verify_response_sig(&resp.ed25519_pub, &transcript, &resp.sig)?;
+
+        let x_secret = X25519Secret::from(self.x25519_priv);
+        let x_peer = X25519PublicKey::from(resp.x25519_pub);
+        let x_ss = x_secret.diffie_hellman(&x_peer);
+        if x_ss.as_bytes().iter().all(|&b| b == 0) {
+            return Err(CryptoError::NonContributorySharedSecret);
+        }
+
+        let ct = Ciphertext::<MlKem768>::try_from(resp.mlkem_ct.as_slice())
+            .map_err(|_| CryptoError::InvalidFormat)?;
+        let pq_ss = self
+            .mlkem_dk
+            .decapsulate(&ct)
+            .map_err(|_| CryptoError::InvalidFormat)?;
+
+        let mut ikm = [0u8; 64];
+        ikm[..32].copy_from_slice(x_ss.as_bytes());
+        ikm[32..].copy_from_slice(pq_ss.as_slice());
+
+        let (outcome, confirm_key) = derive_pairing_outcome(
+            true,
+            resp.ed25519_pub,
+            transcript,
+            &ikm,
+            self.x25519_priv,
+            resp.x25519_pub,
+        )?;
+        ikm.zeroize();
+
+        let mac = hmac_sha256_chunks(&confirm_key, &[b"AEGIS-CONFIRM-v2", &transcript, &[0u8]])?;
+        let confirm = PairingConfirm {
+            transcript,
+            role: 0,
+            mac,
+        };
+        let sas = outcome.sas_words;
+        let fp = outcome.fingerprint_hex();
+
+        self.confirm_key = confirm_key;
+        self.local_confirm = Some(ConfirmBytes(confirm.to_bytes()));
+        self.pending_outcome = Some(outcome);
+        Ok((confirm, sas, fp))
+    }
+
+    /// Verifies the peer's Confirm record and activates the PairingOutcome.
+    pub fn finish(&mut self, peer_confirm: &PairingConfirm) -> Result<PairingOutcome, CryptoError> {
+        let outcome = self
+            .pending_outcome
+            .as_ref()
+            .ok_or(CryptoError::InvalidFormat)?;
+        if peer_confirm.role != 1 || !ct_eq(&peer_confirm.transcript, &outcome.transcript) {
+            return Err(CryptoError::InvalidMac);
+        }
+        let expected_mac = hmac_sha256_chunks(
+            &self.confirm_key,
+            &[b"AEGIS-CONFIRM-v2", &outcome.transcript, &[1u8]],
+        )?;
+        if !ct_eq(&peer_confirm.mac, &expected_mac) {
+            return Err(CryptoError::InvalidMac);
+        }
+        Ok(self.pending_outcome.take().unwrap())
+    }
+}
+
+/// Responder state (processes Offer, exports Response + Confirm, awaits Initiator Confirm).
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct ResponderPairing {
+    confirm_key: [u8; 32],
+    local_confirm: ConfirmBytes,
+    pending_outcome: Option<PairingOutcome>,
+}
+
+impl ResponderPairing {
+    pub fn respond(
+        signing_key: &SigningKey,
+        offer: &PairingOffer,
+        rng: &mut EntropyPool,
+    ) -> Result<(Self, PairingResponse, PairingConfirm, [&'static str; 6], String<16>), CryptoError>
+    {
+        if !rng.is_ready() {
+            return Err(CryptoError::RngNotSeeded);
+        }
+        let local_pub = signing_key.verifying_key().to_bytes();
+        if ct_eq(&local_pub, &offer.ed25519_pub) {
+            return Err(CryptoError::InvalidKey);
+        }
+
+        let mut x_priv = [0u8; 32];
+        let mut nonce = [0u8; 32];
+        rng.fill_bytes_checked(&mut x_priv)?;
+        rng.fill_bytes_checked(&mut nonce)?;
+
+        let x_secret = X25519Secret::from(x_priv);
+        let x_pub = X25519PublicKey::from(&x_secret);
+        let x_peer = X25519PublicKey::from(offer.x25519_pub);
+        let x_ss = x_secret.diffie_hellman(&x_peer);
+        if x_ss.as_bytes().iter().all(|&b| b == 0) {
+            x_priv.zeroize();
+            return Err(CryptoError::NonContributorySharedSecret);
+        }
+
+        let ek_encoded = ml_kem::Encoded::<EncapsulationKey<MlKem768Params>>::try_from(
+            offer.mlkem_ek.as_slice(),
+        )
+        .map_err(|_| CryptoError::InvalidKey)?;
+        let ek = EncapsulationKey::<MlKem768Params>::from_bytes(&ek_encoded);
+        let (ct, pq_ss) = ek
+            .encapsulate(rng)
+            .map_err(|_| CryptoError::InvalidKey)?;
+        let mut ct_bytes = [0u8; MLKEM_CT_LEN];
+        ct_bytes.copy_from_slice(ct.as_slice());
+
+        let mut resp = PairingResponse {
+            ed25519_pub: local_pub,
+            x25519_pub: x_pub.to_bytes(),
+            mlkem_ct: ct_bytes,
+            nonce,
+            sig: [0u8; 64],
+        };
+        let offer_bytes = offer.to_bytes();
+        let transcript = compute_transcript(&offer_bytes, &resp.core_bytes());
+        resp.sig = sign_response_sig(signing_key, &transcript);
+
+        let mut ikm = [0u8; 64];
+        ikm[..32].copy_from_slice(x_ss.as_bytes());
+        ikm[32..].copy_from_slice(pq_ss.as_slice());
+
+        let (outcome, confirm_key) = derive_pairing_outcome(
+            false,
+            offer.ed25519_pub,
+            transcript,
+            &ikm,
+            x_priv,
+            offer.x25519_pub,
+        )?;
+        ikm.zeroize();
+        x_priv.zeroize();
+
+        let mac = hmac_sha256_chunks(&confirm_key, &[b"AEGIS-CONFIRM-v2", &transcript, &[1u8]])?;
+        let confirm = PairingConfirm {
+            transcript,
+            role: 1,
+            mac,
+        };
+        let sas = outcome.sas_words;
+        let fp = outcome.fingerprint_hex();
+
+        Ok((
+            Self {
+                confirm_key,
+                local_confirm: ConfirmBytes(confirm.to_bytes()),
+                pending_outcome: Some(outcome),
+            },
+            resp,
+            confirm,
+            sas,
+            fp,
+        ))
+    }
+
+    pub fn local_confirm(&self) -> Result<PairingConfirm, CryptoError> {
+        PairingConfirm::from_bytes(&self.local_confirm.0)
+    }
+
+    pub fn finish(&mut self, peer_confirm: &PairingConfirm) -> Result<PairingOutcome, CryptoError> {
+        let outcome = self
+            .pending_outcome
+            .as_ref()
+            .ok_or(CryptoError::InvalidFormat)?;
+        if peer_confirm.role != 0 || !ct_eq(&peer_confirm.transcript, &outcome.transcript) {
+            return Err(CryptoError::InvalidMac);
+        }
+        let expected_mac = hmac_sha256_chunks(
+            &self.confirm_key,
+            &[b"AEGIS-CONFIRM-v2", &outcome.transcript, &[0u8]],
+        )?;
+        if !ct_eq(&peer_confirm.mac, &expected_mac) {
+            return Err(CryptoError::InvalidMac);
+        }
+        Ok(self.pending_outcome.take().unwrap())
+    }
+}
+
+fn compute_transcript(offer_bytes: &[u8; OFFER_LEN], resp_core: &[u8; RESPONSE_CORE_LEN]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"AEGIS-PAIR-v2");
+    h.update(offer_bytes);
+    h.update(resp_core);
+    h.finalize().into()
+}
+
+fn sign_response_sig(sk: &SigningKey, transcript: &[u8; 32]) -> [u8; 64] {
+    let mut msg = [0u8; 13 + 32];
+    msg[..13].copy_from_slice(b"AEGIS-RESP-v2");
+    msg[13..].copy_from_slice(transcript);
+    sk.sign(&msg).to_bytes()
+}
+
+fn verify_response_sig(pub_bytes: &[u8; 32], transcript: &[u8; 32], sig_bytes: &[u8; 64]) -> Result<(), CryptoError> {
+    let vk = VerifyingKey::from_bytes(pub_bytes).map_err(|_| CryptoError::InvalidKey)?;
+    let sig = Signature::from_bytes(sig_bytes);
+    let mut msg = [0u8; 13 + 32];
+    msg[..13].copy_from_slice(b"AEGIS-RESP-v2");
+    msg[13..].copy_from_slice(transcript);
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| CryptoError::InvalidSignature)
+}
+
+fn derive_pairing_outcome(
+    is_initiator: bool,
+    peer_ed25519_pub: [u8; 32],
+    transcript: [u8; 32],
+    ikm: &[u8; 64],
+    initial_dh_priv: [u8; 32],
+    initial_dh_remote: [u8; 32],
+) -> Result<(PairingOutcome, [u8; 32]), CryptoError> {
+    let root_key_0 = hkdf_sha256::<32>(Some(&transcript), ikm, b"AEGIS-DR-ROOT-v2")?;
+    let confirm_key = hkdf_sha256::<32>(Some(&transcript), ikm, b"AEGIS-PAIR-CONFIRM-KEY-v2")?;
+    let hk_ir = hkdf_sha256::<32>(Some(&transcript), &root_key_0, b"AEGIS-HK-IR-v2")?;
+    let hk_ri = hkdf_sha256::<32>(Some(&transcript), &root_key_0, b"AEGIS-HK-RI-v2")?;
+    let nhk_ir = hkdf_sha256::<32>(Some(&transcript), &root_key_0, b"AEGIS-NHK-IR-v2")?;
+    let nhk_ri = hkdf_sha256::<32>(Some(&transcript), &root_key_0, b"AEGIS-NHK-RI-v2")?;
+
+    let mut sas_hash = Sha256::new();
+    sas_hash.update(b"AEGIS-SAS-v2");
+    sas_hash.update(transcript);
+    sas_hash.update(ikm);
+    let sas_digest: [u8; 32] = sas_hash.finalize().into();
+    let sas_words = [
+        SAS_WORDS[sas_digest[0] as usize],
+        SAS_WORDS[sas_digest[1] as usize],
+        SAS_WORDS[sas_digest[2] as usize],
+        SAS_WORDS[sas_digest[3] as usize],
+        SAS_WORDS[sas_digest[4] as usize],
+        SAS_WORDS[sas_digest[5] as usize],
+    ];
+
+    let (hk_send, hk_recv, nhk_send, nhk_recv) = if is_initiator {
+        (hk_ir, hk_ri, nhk_ir, nhk_ri)
+    } else {
+        (hk_ri, hk_ir, nhk_ri, nhk_ir)
+    };
+
+    Ok((
+        PairingOutcome {
+            peer_ed25519_pub,
+            transcript,
+            root_key_0,
+            hk_send,
+            hk_recv,
+            nhk_send,
+            nhk_recv,
+            initial_dh_priv,
+            initial_dh_remote,
+            is_initiator,
+            sas_words,
+        },
+        confirm_key,
+    ))
+}
+
+/// Computes the 16-hex-char fingerprint of any Ed25519 public key.
+pub fn pubkey_fingerprint_hex(ed25519_pub: &[u8; 32]) -> String<16> {
+    let mut h = Sha256::new();
+    h.update(b"AEGIS-ID-FP-v2");
+    h.update(ed25519_pub);
+    let digest: [u8; 32] = h.finalize().into();
+    bytes_to_hex16(&digest)
+}
+
+fn bytes_to_hex16(bytes: &[u8; 32]) -> String<16> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::<16>::new();
+    for &b in &bytes[..8] {
+        let _ = out.push(HEX[(b >> 4) as usize] as char);
+        let _ = out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+pub fn encode_aegis1(data: &[u8]) -> Result<String<MAX_AEGIS_TEXT_LEN>, CryptoError> {
+    let mut out = String::<MAX_AEGIS_TEXT_LEN>::new();
+    out.push_str(AEGIS_PREFIX)
+        .map_err(|_| CryptoError::BufferTooSmall)?;
+    let mut i = 0;
+    while i < data.len() {
+        let b0 = data[i];
+        let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+        let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(B64URL[((triple >> 18) & 0x3f) as usize] as char)
+            .map_err(|_| CryptoError::BufferTooSmall)?;
+        out.push(B64URL[((triple >> 12) & 0x3f) as usize] as char)
+            .map_err(|_| CryptoError::BufferTooSmall)?;
+        if i + 1 < data.len() {
+            out.push(B64URL[((triple >> 6) & 0x3f) as usize] as char)
+                .map_err(|_| CryptoError::BufferTooSmall)?;
+        }
+        if i + 2 < data.len() {
+            out.push(B64URL[(triple & 0x3f) as usize] as char)
+                .map_err(|_| CryptoError::BufferTooSmall)?;
+        }
+        i += 3;
+    }
+    Ok(out)
+}
+
+fn b64url_val(c: u8) -> Result<u8, CryptoError> {
+    match c {
+        b'A'..=b'Z' => Ok(c - b'A'),
+        b'a'..=b'z' => Ok(c - b'a' + 26),
+        b'0'..=b'9' => Ok(c - b'0' + 52),
+        b'-' => Ok(62),
+        b'_' => Ok(63),
+        _ => Err(CryptoError::InvalidFormat),
+    }
+}
+
+pub fn decode_aegis1<const N: usize>(s: &str) -> Result<[u8; N], CryptoError> {
+    let trimmed = s.trim();
+    let rest = trimmed
+        .strip_prefix(AEGIS_PREFIX)
+        .ok_or(CryptoError::InvalidFormat)?;
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return Err(CryptoError::InvalidFormat);
+    }
+    let mut out = Vec::<u8, N>::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rem = bytes.len() - i;
+        if rem >= 4 {
+            let v0 = b64url_val(bytes[i])? as u32;
+            let v1 = b64url_val(bytes[i + 1])? as u32;
+            let v2 = b64url_val(bytes[i + 2])? as u32;
+            let v3 = b64url_val(bytes[i + 3])? as u32;
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+            out.push(((triple >> 16) & 0xff) as u8)
+                .map_err(|_| CryptoError::InvalidFormat)?;
+            out.push(((triple >> 8) & 0xff) as u8)
+                .map_err(|_| CryptoError::InvalidFormat)?;
+            out.push((triple & 0xff) as u8)
+                .map_err(|_| CryptoError::InvalidFormat)?;
+            i += 4;
+        } else if rem == 3 {
+            let v0 = b64url_val(bytes[i])? as u32;
+            let v1 = b64url_val(bytes[i + 1])? as u32;
+            let v2 = b64url_val(bytes[i + 2])? as u32;
+            if (v2 & 0x03) != 0 {
+                return Err(CryptoError::InvalidFormat);
+            }
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6);
+            out.push(((triple >> 16) & 0xff) as u8)
+                .map_err(|_| CryptoError::InvalidFormat)?;
+            out.push(((triple >> 8) & 0xff) as u8)
+                .map_err(|_| CryptoError::InvalidFormat)?;
+            i += 3;
+        } else if rem == 2 {
+            let v0 = b64url_val(bytes[i])? as u32;
+            let v1 = b64url_val(bytes[i + 1])? as u32;
+            if (v1 & 0x0f) != 0 {
+                return Err(CryptoError::InvalidFormat);
+            }
+            let triple = (v0 << 18) | (v1 << 12);
+            out.push(((triple >> 16) & 0xff) as u8)
+                .map_err(|_| CryptoError::InvalidFormat)?;
+            i += 2;
+        }
+    }
+    if out.len() != N {
+        return Err(CryptoError::InvalidFormat);
+    }
+    let mut arr = [0u8; N];
+    arr.copy_from_slice(&out);
+    Ok(arr)
+}
+
+==> crates/aegis-crypto/src/ratchet.rs <==
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::{
+    csprng::EntropyPool,
+    kdf::{ct_eq, hkdf_sha256, hmac_sha256_chunks},
+    pairing::PairingOutcome,
+    CryptoError,
+};
+
+pub const MAX_SKIP: usize = 32;
+pub const TAG_LOOKAHEAD: u32 = 32;
+/// 10*32 + 3*4 + 4 + (1 + 4 + 8 + 32 + 32) * MAX_SKIP = 336 + 77 * 32 = 2800 bytes
+pub const RATCHET_SERIALIZED_LEN: usize = 32 * 10 + 4 * 3 + 4 + (1 + 4 + 8 + 32 + 32) * MAX_SKIP;
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct MessageKey(pub [u8; 32]);
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SkippedEntry {
+    pub used: bool,
+    pub n: u32,
+    pub tag: [u8; 8],
+    pub hk: [u8; 32],
+    pub mk: [u8; 32],
+}
+
+impl Default for SkippedEntry {
+    fn default() -> Self {
+        Self {
+            used: false,
+            n: 0,
+            tag: [0u8; 8],
+            hk: [0u8; 32],
+            mk: [0u8; 32],
+        }
+    }
+}
+
+/// Signal-style Header-Encrypted Double Ratchet state (fixed capacity, zero heap).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct RatchetState {
+    rk: [u8; 32],
+    dh_self_priv: [u8; 32],
+    dh_self_pub: [u8; 32],
+    dh_remote: [u8; 32],
+    cks: [u8; 32],
+    ckr: [u8; 32],
+    has_cks: bool,
+    has_ckr: bool,
+    hks: [u8; 32],
+    hkr: [u8; 32],
+    nhks: [u8; 32],
+    nhkr: [u8; 32],
+    ns: u32,
+    nr: u32,
+    pn: u32,
+    needs_dh_step: bool,
+    skipped: [SkippedEntry; MAX_SKIP],
+    skipped_cursor: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagMatch {
+    Skipped { slot: usize, n: u32 },
+    CurrentChain { n: u32 },
+    NextHeaderStep { n: u32 },
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct OutgoingCryptoPlan {
+    pub routing_tag: [u8; 8],
+    pub header_key: [u8; 32],
+    pub dh_pub: [u8; 32],
+    pub pn: u32,
+    pub n: u32,
+    pub mk: MessageKey,
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct IncomingDecryptPlan {
+    #[zeroize(skip)]
+    pub tag_match: TagMatch,
+    pub header_key: [u8; 32],
+}
+
+impl RatchetState {
+    /// Initializes a Double Ratchet session from a verified hybrid pairing ceremony.
+    pub fn from_pairing(outcome: &PairingOutcome) -> Result<Self, CryptoError> {
+        let dh_self_secret = X25519Secret::from(outcome.initial_dh_priv);
+        let dh_self_pub = X25519PublicKey::from(&dh_self_secret).to_bytes();
+
+        let mut state = Self {
+            rk: outcome.root_key_0,
+            dh_self_priv: outcome.initial_dh_priv,
+            dh_self_pub,
+            dh_remote: outcome.initial_dh_remote,
+            cks: [0u8; 32],
+            ckr: [0u8; 32],
+            has_cks: false,
+            has_ckr: false,
+            hks: outcome.hk_send,
+            hkr: outcome.hk_recv,
+            nhks: outcome.nhk_send,
+            nhkr: outcome.nhk_recv,
+            ns: 0,
+            nr: 0,
+            pn: 0,
+            needs_dh_step: false,
+            skipped: core::array::from_fn(|_| SkippedEntry::default()),
+            skipped_cursor: 0,
+        };
+
+        if outcome.is_initiator {
+            // Initiator establishes initial sending chain immediately.
+            let dh_out = x25519_dh(&state.dh_self_priv, &state.dh_remote)?;
+            let (rk_new, cks_new, nhks_new) = kdf_rk(&state.rk, &dh_out)?;
+            state.rk = rk_new;
+            state.cks = cks_new;
+            state.has_cks = true;
+            state.nhks = nhks_new;
+        } else {
+            // Responder matches initiator's initial sending chain as its receiving chain.
+            let dh_out = x25519_dh(&state.dh_self_priv, &state.dh_remote)?;
+            let (rk_new, ckr_new, nhkr_new) = kdf_rk(&state.rk, &dh_out)?;
+            state.rk = rk_new;
+            state.ckr = ckr_new;
+            state.has_ckr = true;
+            state.nhkr = nhkr_new;
+            state.needs_dh_step = true;
+        }
+
+        Ok(state)
+    }
+
+    /// Computes the per-packet one-time 8-byte routing tag from `(hk, n)`.
+    pub fn compute_routing_tag(hk: &[u8; 32], n: u32) -> Result<[u8; 8], CryptoError> {
+        let mac = hmac_sha256_chunks(hk, &[b"AEGIS-TAG", &n.to_be_bytes()])?;
+        let mut tag = [0u8; 8];
+        tag.copy_from_slice(&mac[..8]);
+        Ok(tag)
+    }
+
+    /// Advances the sending ratchet (performing a fresh X25519 DH step if we received a peer reply)
+    /// and yields a one-time `MessageKey` + header key + routing tag.
+    pub fn ratchet_encrypt_step(
+        &mut self,
+        rng: &mut EntropyPool,
+    ) -> Result<OutgoingCryptoPlan, CryptoError> {
+        if self.needs_dh_step || !self.has_cks {
+            let mut next_priv = [0u8; 32];
+            rng.fill_bytes_checked(&mut next_priv)?;
+            let next_secret = X25519Secret::from(next_priv);
+            let next_pub = X25519PublicKey::from(&next_secret).to_bytes();
+
+            let dh_out = x25519_dh(&next_priv, &self.dh_remote)?;
+            let (rk_new, cks_new, nhks_new) = kdf_rk(&self.rk, &dh_out)?;
+
+            self.pn = self.ns;
+            self.ns = 0;
+            self.hks = self.nhks;
+            self.nhks = nhks_new;
+            self.rk = rk_new;
+            self.cks = cks_new;
+            self.has_cks = true;
+            self.dh_self_priv.zeroize();
+            self.dh_self_priv = next_priv;
+            self.dh_self_pub = next_pub;
+            self.needs_dh_step = false;
+            next_priv.zeroize();
+        }
+
+        let n = self.ns;
+        let (ck_next, mk) = kdf_ck(&self.cks)?;
+        self.cks = ck_next;
+        self.ns = self.ns.checked_add(1).ok_or(CryptoError::KdfFailed)?;
+
+        let routing_tag = Self::compute_routing_tag(&self.hks, n)?;
+        Ok(OutgoingCryptoPlan {
+            routing_tag,
+            header_key: self.hks,
+            dh_pub: self.dh_self_pub,
+            pn: self.pn,
+            n,
+            mk,
+        })
+    }
+
+    /// O(1)-bounded tag lookahead against skipped keys, current `hkr`, and `nhkr`.
+    pub fn match_routing_tag(&self, tag: &[u8; 8]) -> Result<Option<IncomingDecryptPlan>, CryptoError> {
+        for (slot, entry) in self.skipped.iter().enumerate() {
+            if entry.used && ct_eq(&entry.tag, tag) {
+                return Ok(Some(IncomingDecryptPlan {
+                    tag_match: TagMatch::Skipped {
+                        slot,
+                        n: entry.n,
+                    },
+                    header_key: entry.hk,
+                }));
+            }
+        }
+        if self.has_ckr {
+            for offset in 0..TAG_LOOKAHEAD {
+                let candidate_n = match self.nr.checked_add(offset) {
+                    Some(v) => v,
+                    None => break,
+                };
+                let candidate_tag = Self::compute_routing_tag(&self.hkr, candidate_n)?;
+                if ct_eq(&candidate_tag, tag) {
+                    return Ok(Some(IncomingDecryptPlan {
+                        tag_match: TagMatch::CurrentChain { n: candidate_n },
+                        header_key: self.hkr,
+                    }));
+                }
+            }
+        }
+        for n in 0..TAG_LOOKAHEAD {
+            let candidate_tag = Self::compute_routing_tag(&self.nhkr, n)?;
+            if ct_eq(&candidate_tag, tag) {
+                return Ok(Some(IncomingDecryptPlan {
+                    tag_match: TagMatch::NextHeaderStep { n },
+                    header_key: self.nhkr,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Derives the one-time `MessageKey` for a matched candidate WITHOUT mutating `self` until
+    /// `commit_incoming` is called after AEAD verification succeeds!
+    pub fn derive_incoming_mk(
+        &self,
+        plan: &IncomingDecryptPlan,
+        peer_dh_pub: &[u8; 32],
+        pn: u32,
+        n: u32,
+    ) -> Result<MessageKey, CryptoError> {
+        match plan.tag_match {
+            TagMatch::Skipped { slot, n: expected_n } => {
+                if n != expected_n {
+                    return Err(CryptoError::ReplayOrUnknownTag);
+                }
+                let entry = self.skipped.get(slot).ok_or(CryptoError::ReplayOrUnknownTag)?;
+                if !entry.used {
+                    return Err(CryptoError::ReplayOrUnknownTag);
+                }
+                Ok(MessageKey(entry.mk))
+            }
+            TagMatch::CurrentChain { n: matched_n } => {
+                if n != matched_n || n < self.nr {
+                    return Err(CryptoError::ReplayOrUnknownTag);
+                }
+                let steps = n - self.nr;
+                if steps as usize > MAX_SKIP {
+                    return Err(CryptoError::TooManySkippedMessages);
+                }
+                let mut ck = self.ckr;
+                for _ in 0..steps {
+                    let (next_ck, _skip_mk) = kdf_ck(&ck)?;
+                    ck = next_ck;
+                }
+                let (_next_ck, mk) = kdf_ck(&ck)?;
+                ck.zeroize();
+                Ok(mk)
+            }
+            TagMatch::NextHeaderStep { n: matched_n } => {
+                if n != matched_n {
+                    return Err(CryptoError::ReplayOrUnknownTag);
+                }
+                if pn < self.nr || (pn - self.nr) as usize > MAX_SKIP || (n as usize) > MAX_SKIP {
+                    return Err(CryptoError::TooManySkippedMessages);
+                }
+                let dh_out = x25519_dh(&self.dh_self_priv, peer_dh_pub)?;
+                let (_rk_new, mut ck_new, _nhkr_new) = kdf_rk(&self.rk, &dh_out)?;
+                for _ in 0..n {
+                    let (next_ck, _skip_mk) = kdf_ck(&ck_new)?;
+                    ck_new = next_ck;
+                }
+                let (_next_ck, mk) = kdf_ck(&ck_new)?;
+                ck_new.zeroize();
+                Ok(mk)
+            }
+        }
+    }
+
+    /// Commits ratchet state advancement ONLY after both header and body AEAD tags succeeded.
+    /// Stores any skipped message keys in the bounded ring and zeroizes consumed keys immediately.
+    pub fn commit_incoming(
+        &mut self,
+        plan: &IncomingDecryptPlan,
+        peer_dh_pub: &[u8; 32],
+        pn: u32,
+        n: u32,
+    ) -> Result<(), CryptoError> {
+        match plan.tag_match {
+            TagMatch::Skipped { slot, .. } => {
+                if let Some(entry) = self.skipped.get_mut(slot) {
+                    entry.used = false;
+                    entry.n = 0;
+                    entry.tag.zeroize();
+                    entry.hk.zeroize();
+                    entry.mk.zeroize();
+                }
+                Ok(())
+            }
+            TagMatch::CurrentChain { .. } => {
+                self.skip_message_keys(n)?;
+                let (next_ck, _consumed_mk) = kdf_ck(&self.ckr)?;
+                self.ckr = next_ck;
+                self.nr = n.checked_add(1).ok_or(CryptoError::KdfFailed)?;
+                Ok(())
+            }
+            TagMatch::NextHeaderStep { .. } => {
+                if self.has_ckr {
+                    self.skip_message_keys(pn)?;
+                }
+                let dh_out = x25519_dh(&self.dh_self_priv, peer_dh_pub)?;
+                let (rk_new, ckr_new, nhkr_new) = kdf_rk(&self.rk, &dh_out)?;
+                self.rk = rk_new;
+                self.hkr = self.nhkr;
+                self.nhkr = nhkr_new;
+                self.dh_remote = *peer_dh_pub;
+                self.ckr = ckr_new;
+                self.has_ckr = true;
+                self.nr = 0;
+                self.needs_dh_step = true;
+
+                self.skip_message_keys(n)?;
+                let (next_ck, _consumed_mk) = kdf_ck(&self.ckr)?;
+                self.ckr = next_ck;
+                self.nr = n.checked_add(1).ok_or(CryptoError::KdfFailed)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn skip_message_keys(&mut self, until: u32) -> Result<(), CryptoError> {
+        if until < self.nr {
+            return Err(CryptoError::ReplayOrUnknownTag);
+        }
+        if (until - self.nr) as usize > MAX_SKIP {
+            return Err(CryptoError::TooManySkippedMessages);
+        }
+        while self.nr < until {
+            let tag = Self::compute_routing_tag(&self.hkr, self.nr)?;
+            let (next_ck, mk) = kdf_ck(&self.ckr)?;
+            self.ckr = next_ck;
+            let idx = (self.skipped_cursor as usize) % MAX_SKIP;
+            self.skipped[idx].zeroize();
+            self.skipped[idx] = SkippedEntry {
+                used: true,
+                n: self.nr,
+                tag,
+                hk: self.hkr,
+                mk: mk.0,
+            };
+            self.skipped_cursor = ((idx + 1) % MAX_SKIP) as u8;
+            self.nr += 1;
+        }
+        Ok(())
+    }
+
+    /// Canonical fixed-size serialization for encrypted storage inside `aegis-vault`.
+    pub fn to_bytes(&self) -> [u8; RATCHET_SERIALIZED_LEN] {
+        let mut out = [0u8; RATCHET_SERIALIZED_LEN];
+        let mut pos = 0;
+        let mut write = |src: &[u8]| {
+            out[pos..pos + src.len()].copy_from_slice(src);
+            pos += src.len();
+        };
+        write(&self.rk);
+        write(&self.dh_self_priv);
+        write(&self.dh_self_pub);
+        write(&self.dh_remote);
+        write(&self.cks);
+        write(&self.ckr);
+        write(&self.hks);
+        write(&self.hkr);
+        write(&self.nhks);
+        write(&self.nhkr);
+        write(&self.ns.to_be_bytes());
+        write(&self.nr.to_be_bytes());
+        write(&self.pn.to_be_bytes());
+        write(&[
+            self.has_cks as u8,
+            self.has_ckr as u8,
+            self.needs_dh_step as u8,
+            self.skipped_cursor,
+        ]);
+        for entry in &self.skipped {
+            write(&[entry.used as u8]);
+            write(&entry.n.to_be_bytes());
+            write(&entry.tag);
+            write(&entry.hk);
+            write(&entry.mk);
+        }
+        debug_assert_eq!(pos, RATCHET_SERIALIZED_LEN);
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, CryptoError> {
+        if raw.len() != RATCHET_SERIALIZED_LEN {
+            return Err(CryptoError::InvalidFormat);
+        }
+        fn read32(raw: &[u8], pos: &mut usize) -> [u8; 32] {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&raw[*pos..*pos + 32]);
+            *pos += 32;
+            a
+        }
+        fn read_u32(raw: &[u8], pos: &mut usize) -> u32 {
+            let v = u32::from_be_bytes(raw[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            v
+        }
+        let mut pos = 0;
+        let rk = read32(raw, &mut pos);
+        let dh_self_priv = read32(raw, &mut pos);
+        let dh_self_pub = read32(raw, &mut pos);
+        let dh_remote = read32(raw, &mut pos);
+        let cks = read32(raw, &mut pos);
+        let ckr = read32(raw, &mut pos);
+        let hks = read32(raw, &mut pos);
+        let hkr = read32(raw, &mut pos);
+        let nhks = read32(raw, &mut pos);
+        let nhkr = read32(raw, &mut pos);
+        let ns = read_u32(raw, &mut pos);
+        let nr = read_u32(raw, &mut pos);
+        let pn = read_u32(raw, &mut pos);
+        let has_cks = raw[pos] != 0;
+        let has_ckr = raw[pos + 1] != 0;
+        let needs_dh_step = raw[pos + 2] != 0;
+        let skipped_cursor = raw[pos + 3] % (MAX_SKIP as u8);
+        pos += 4;
+        let mut skipped: [SkippedEntry; MAX_SKIP] = core::array::from_fn(|_| SkippedEntry::default());
+        for entry in &mut skipped {
+            entry.used = raw[pos] != 0;
+            pos += 1;
+            entry.n = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            entry.tag.copy_from_slice(&raw[pos..pos + 8]);
+            pos += 8;
+            entry.hk.copy_from_slice(&raw[pos..pos + 32]);
+            pos += 32;
+            entry.mk.copy_from_slice(&raw[pos..pos + 32]);
+            pos += 32;
+        }
+        debug_assert_eq!(pos, RATCHET_SERIALIZED_LEN);
+        Ok(Self {
+            rk,
+            dh_self_priv,
+            dh_self_pub,
+            dh_remote,
+            cks,
+            ckr,
+            has_cks,
+            has_ckr,
+            hks,
+            hkr,
+            nhks,
+            nhkr,
+            ns,
+            nr,
+            pn,
+            needs_dh_step,
+            skipped,
+            skipped_cursor,
+        })
+    }
+
+    pub fn ns(&self) -> u32 {
+        self.ns
+    }
+
+    pub fn nr(&self) -> u32 {
+        self.nr
+    }
+}
+
+fn x25519_dh(priv_bytes: &[u8; 32], pub_bytes: &[u8; 32]) -> Result<[u8; 32], CryptoError> {
+    let secret = X25519Secret::from(*priv_bytes);
+    let public = X25519PublicKey::from(*pub_bytes);
+    let ss = secret.diffie_hellman(&public);
+    let out = *ss.as_bytes();
+    if out.iter().all(|&b| b == 0) {
+        return Err(CryptoError::NonContributorySharedSecret);
+    }
+    Ok(out)
+}
+
+fn kdf_rk(rk: &[u8; 32], dh_out: &[u8; 32]) -> Result<([u8; 32], [u8; 32], [u8; 32]), CryptoError> {
+    let okm = hkdf_sha256::<96>(Some(rk), dh_out, b"AEGIS-DR-RK-v2")?;
+    let mut rk_new = [0u8; 32];
+    let mut ck_new = [0u8; 32];
+    let mut nhk_new = [0u8; 32];
+    rk_new.copy_from_slice(&okm[0..32]);
+    ck_new.copy_from_slice(&okm[32..64]);
+    nhk_new.copy_from_slice(&okm[64..96]);
+    Ok((rk_new, ck_new, nhk_new))
+}
+
+fn kdf_ck(ck: &[u8; 32]) -> Result<([u8; 32], MessageKey), CryptoError> {
+    let mk = hmac_sha256_chunks(ck, &[&[0x01]])?;
+    let ck_next = hmac_sha256_chunks(ck, &[&[0x02]])?;
+    Ok((ck_next, MessageKey(mk)))
+}
+
+==> crates/aegis-vault/src/lib.rs <==
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Clean-room encrypted flash vault (`aegis-vault`) for AEGIS-LoRa.
+//!
+//! Security model:
+//! - Only `VaultMeta` (salt, failed-unlock counter, constant-time duress verifier,
+//!   armed-next-boot & locked-relay booleans) is unencrypted.
+//! - Node identity private key, `mesh_rf_key`, RF preferences, and every paired
+//!   contact's Double Ratchet state live inside AEAD-encrypted records under an
+//!   Argon2id RAM-only KEK bound to `salt || chip_uid`.
+//! - Brute-force PIN failures auto-wipe the entire flash region at threshold.
+//! - Entering the silent Duress PIN atomically wipes the real vault and presents
+//!   a clean empty decoy vault without signaling duress.
+
+pub mod vault;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultError {
+    NotProvisioned,
+    AlreadyProvisioned,
+    Locked,
+    UnlockFailed,
+    VaultWiped,
+    StorageFault,
+    InvalidInput,
+    NoFreeContactSlot,
+    ContactNotFound,
+    Crypto(aegis_crypto::CryptoError),
+}
+
+impl From<aegis_crypto::CryptoError> for VaultError {
+    fn from(e: aegis_crypto::CryptoError) -> Self {
+        Self::Crypto(e)
+    }
+}
+
+==> crates/aegis-vault/src/vault.rs <==
+use aegis_crypto::{
+    csprng::EntropyPool,
+    kdf::{ct_eq, derive_duress_verifier, derive_vault_kek},
+    ratchet::{RatchetState, RATCHET_SERIALIZED_LEN},
+};
+use aegis_proto::frame::{crc16_ccitt_false, ModemPreset};
+use chacha20poly1305::{
+    aead::{AeadInPlace, KeyInit},
+    ChaCha20Poly1305, Nonce, Tag,
+};
+use heapless::{String, Vec};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::VaultError;
+
+pub const MAX_CONTACTS: usize = 16;
+pub const MAX_LABEL_LEN: usize = 16;
+pub const DEFAULT_MAX_FAILED_UNLOCKS: u8 = 5;
+
+pub const KEY_META: u8 = 0x01;
+pub const KEY_CORE: u8 = 0x02;
+pub const KEY_CONTACT_BASE: u8 = 0x10; // 0x10..=0x1F
+
+pub const META_LEN: usize = 84;
+pub const CORE_PLAIN_LEN: usize = 1 + MAX_LABEL_LEN + 32 + 1 + 32 + 7; // 89 bytes
+pub const CONTACT_PLAIN_LEN: usize = 1 + 32 + 1 + RATCHET_SERIALIZED_LEN; // 2706 bytes
+pub const MAX_RECORD_BYTES: usize = 12 + CONTACT_PLAIN_LEN + 16; // 2734 bytes (< 4096 B page!)
+
+const META_MAGIC: [u8; 4] = *b"AEGM";
+const META_VERSION: u8 = 1;
+const CORE_VERSION: u8 = 1;
+const CONTACT_VERSION: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultMeta {
+    pub salt: [u8; 32],
+    pub failed_unlock_count: u8,
+    pub max_failed_unlocks: u8,
+    pub duress_enabled: bool,
+    pub duress_verifier: [u8; 32],
+    pub relay_while_locked: bool,
+    pub armed_next_boot: bool,
+}
+
+impl VaultMeta {
+    pub fn to_bytes(&self) -> [u8; META_LEN] {
+        let mut out = [0u8; META_LEN];
+        out[0..4].copy_from_slice(&META_MAGIC);
+        out[4] = META_VERSION;
+        out[5] = self.failed_unlock_count;
+        out[6] = self.max_failed_unlocks;
+        out[7] = (self.duress_enabled as u8)
+            | ((self.relay_while_locked as u8) << 1)
+            | ((self.armed_next_boot as u8) << 2);
+        out[8..40].copy_from_slice(&self.salt);
+        out[40..72].copy_from_slice(&self.duress_verifier);
+        // 72..82 reserved zero
+        let crc = crc16_ccitt_false(&out[0..82]);
+        out[82..84].copy_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, VaultError> {
+        if raw.len() != META_LEN || raw[0..4] != META_MAGIC || raw[4] != META_VERSION {
+            return Err(VaultError::StorageFault);
+        }
+        let expected_crc = crc16_ccitt_false(&raw[0..82]);
+        let actual_crc = u16::from_be_bytes([raw[82], raw[83]]);
+        if expected_crc != actual_crc {
+            return Err(VaultError::StorageFault);
+        }
+        let flags = raw[7];
+        let mut salt = [0u8; 32];
+        let mut duress_verifier = [0u8; 32];
+        salt.copy_from_slice(&raw[8..40]);
+        duress_verifier.copy_from_slice(&raw[40..72]);
+        Ok(Self {
+            salt,
+            failed_unlock_count: raw[5],
+            max_failed_unlocks: raw[6].max(1),
+            duress_enabled: (flags & 1) != 0,
+            duress_verifier,
+            relay_while_locked: (flags & 2) != 0,
+            armed_next_boot: (flags & 4) != 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RfDefaults {
+    pub tx_power_dbm: i8,
+    pub preset: ModemPreset,
+    pub fhss_enabled: bool,
+    pub cover_traffic: bool,
+    pub cover_mean_secs: u16,
+    pub idle_lock_secs: u16,
+}
+
+impl Default for RfDefaults {
+    fn default() -> Self {
+        Self {
+            tx_power_dbm: 2,
+            preset: ModemPreset::Fast,
+            fhss_enabled: false,
+            cover_traffic: false,
+            cover_mean_secs: 45,
+            idle_lock_secs: 900,
+        }
+    }
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct VaultCore {
+    #[zeroize(skip)]
+    pub label: String<MAX_LABEL_LEN>,
+    pub ed25519_secret: [u8; 32],
+    pub mesh_rf_key: Option<[u8; 32]>,
+    #[zeroize(skip)]
+    pub rf_defaults: RfDefaults,
+}
+
+impl VaultCore {
+    pub fn empty() -> Self {
+        Self {
+            label: String::new(),
+            ed25519_secret: [0u8; 32],
+            mesh_rf_key: None,
+            rf_defaults: RfDefaults::default(),
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; CORE_PLAIN_LEN] {
+        let mut out = [0u8; CORE_PLAIN_LEN];
+        let lbl = self.label.as_bytes();
+        out[0] = lbl.len() as u8;
+        out[1..1 + lbl.len()].copy_from_slice(lbl);
+        let mut pos = 1 + MAX_LABEL_LEN;
+        out[pos..pos + 32].copy_from_slice(&self.ed25519_secret);
+        pos += 32;
+        if let Some(ref k) = self.mesh_rf_key {
+            out[pos] = 1;
+            out[pos + 1..pos + 33].copy_from_slice(k);
+        } else {
+            out[pos] = 0;
+        }
+        pos += 33;
+        out[pos] = self.rf_defaults.tx_power_dbm as u8;
+        out[pos + 1] = self.rf_defaults.preset.to_u8();
+        out[pos + 2] =
+            (self.rf_defaults.fhss_enabled as u8) | ((self.rf_defaults.cover_traffic as u8) << 1);
+        out[pos + 3..pos + 5].copy_from_slice(&self.rf_defaults.cover_mean_secs.to_be_bytes());
+        out[pos + 5..pos + 7].copy_from_slice(&self.rf_defaults.idle_lock_secs.to_be_bytes());
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, VaultError> {
+        if raw.len() != CORE_PLAIN_LEN {
+            return Err(VaultError::StorageFault);
+        }
+        let lbl_len = raw[0] as usize;
+        if lbl_len == 0 || lbl_len > MAX_LABEL_LEN {
+            return Err(VaultError::StorageFault);
+        }
+        let lbl_str = core::str::from_utf8(&raw[1..1 + lbl_len])
+            .map_err(|_| VaultError::StorageFault)?;
+        let mut label = String::<MAX_LABEL_LEN>::new();
+        label
+            .push_str(lbl_str)
+            .map_err(|_| VaultError::StorageFault)?;
+
+        let mut pos = 1 + MAX_LABEL_LEN;
+        let mut ed25519_secret = [0u8; 32];
+        ed25519_secret.copy_from_slice(&raw[pos..pos + 32]);
+        pos += 32;
+
+        let mesh_rf_key = if raw[pos] == 1 {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&raw[pos + 1..pos + 33]);
+            Some(k)
+        } else if raw[pos] == 0 {
+            None
+        } else {
+            return Err(VaultError::StorageFault);
+        };
+        pos += 33;
+
+        let tx_power_dbm = (raw[pos] as i8).clamp(2, 20);
+        let preset = ModemPreset::from_u8(raw[pos + 1]).ok_or(VaultError::StorageFault)?;
+        let flags = raw[pos + 2];
+        let cover_mean_secs = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]).clamp(15, 120);
+        let idle_lock_secs = u16::from_be_bytes([raw[pos + 5], raw[pos + 6]]);
+
+        Ok(Self {
+            label,
+            ed25519_secret,
+            mesh_rf_key,
+            rf_defaults: RfDefaults {
+                tx_power_dbm,
+                preset,
+                fhss_enabled: (flags & 1) != 0,
+                cover_traffic: (flags & 2) != 0,
+                cover_mean_secs,
+                idle_lock_secs,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct ContactRecord {
+    pub contact_id: u8, // 1..=16
+    pub peer_ed25519_pub: [u8; 32],
+    pub blocked: bool,
+    pub ratchet: RatchetState,
+}
+
+impl ContactRecord {
+    pub fn to_bytes(&self) -> [u8; CONTACT_PLAIN_LEN] {
+        let mut out = [0u8; CONTACT_PLAIN_LEN];
+        out[0] = self.contact_id;
+        out[1..33].copy_from_slice(&self.peer_ed25519_pub);
+        out[33] = self.blocked as u8;
+        out[34..].copy_from_slice(&self.ratchet.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, VaultError> {
+        if raw.len() != CONTACT_PLAIN_LEN {
+            return Err(VaultError::StorageFault);
+        }
+        let contact_id = raw[0];
+        if contact_id == 0 || contact_id as usize > MAX_CONTACTS {
+            return Err(VaultError::StorageFault);
+        }
+        let mut peer_ed25519_pub = [0u8; 32];
+        peer_ed25519_pub.copy_from_slice(&raw[1..33]);
+        let blocked = raw[33] != 0;
+        let ratchet = RatchetState::from_bytes(&raw[34..])?;
+        Ok(Self {
+            contact_id,
+            peer_ed25519_pub,
+            blocked,
+            ratchet,
+        })
+    }
+}
+
+/// Abstract key-value flash storage backing the encrypted vault.
+pub trait VaultStorage {
+    fn load_key(&mut self, key: u8, out: &mut [u8]) -> Result<Option<usize>, VaultError>;
+    fn save_key(&mut self, key: u8, data: &[u8]) -> Result<(), VaultError>;
+    fn delete_key(&mut self, key: u8) -> Result<(), VaultError>;
+    fn wipe_all(&mut self) -> Result<(), VaultError>;
+}
+
+/// Lightweight pending flash operation descriptor (48 bytes total for queue of 24!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlashOp {
+    Save(u8),
+    Delete(u8),
+    WipeAll,
+}
+
+/// RAM-cached `VaultStorage` that records pending flash mutations for async commit.
+pub struct BufferedVaultStorage {
+    meta: Option<Vec<u8, META_LEN>>,
+    core: Option<Vec<u8, MAX_RECORD_BYTES>>,
+    contacts: [Option<Vec<u8, MAX_RECORD_BYTES>>; MAX_CONTACTS],
+    pending: Vec<FlashOp, 24>,
+}
+
+impl Default for BufferedVaultStorage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BufferedVaultStorage {
+    pub fn new() -> Self {
+        Self {
+            meta: None,
+            core: None,
+            contacts: core::array::from_fn(|_| None),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Pre-loads a record read from hardware flash at boot without queueing a dirty op.
+    pub fn seed_from_flash(&mut self, key: u8, data: &[u8]) -> Result<(), VaultError> {
+        match key {
+            KEY_META => {
+                let mut v = Vec::new();
+                v.extend_from_slice(data)
+                    .map_err(|_| VaultError::StorageFault)?;
+                self.meta = Some(v);
+            }
+            KEY_CORE => {
+                let mut v = Vec::new();
+                v.extend_from_slice(data)
+                    .map_err(|_| VaultError::StorageFault)?;
+                self.core = Some(v);
+            }
+            k if (KEY_CONTACT_BASE..KEY_CONTACT_BASE + MAX_CONTACTS as u8).contains(&k) => {
+                let idx = (k - KEY_CONTACT_BASE) as usize;
+                let mut v = Vec::new();
+                v.extend_from_slice(data)
+                    .map_err(|_| VaultError::StorageFault)?;
+                self.contacts[idx] = Some(v);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn take_pending(&mut self) -> Vec<FlashOp, 24> {
+        core::mem::take(&mut self.pending)
+    }
+
+    pub fn pop_pending(&mut self) -> Option<FlashOp> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
+    }
+
+    pub fn peek_key(&self, key: u8) -> Option<&[u8]> {
+        match key {
+            KEY_META => self.meta.as_deref(),
+            KEY_CORE => self.core.as_deref(),
+            k if (KEY_CONTACT_BASE..KEY_CONTACT_BASE + MAX_CONTACTS as u8).contains(&k) => {
+                self.contacts[(k - KEY_CONTACT_BASE) as usize].as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn queue_op(&mut self, op: FlashOp) -> Result<(), VaultError> {
+        match op {
+            FlashOp::WipeAll => {
+                self.pending.clear();
+                self.pending.push(FlashOp::WipeAll).map_err(|_| VaultError::StorageFault)
+            }
+            FlashOp::Save(k) | FlashOp::Delete(k) => {
+                self.pending.retain(|existing| match existing {
+                    FlashOp::Save(ek) | FlashOp::Delete(ek) => *ek != k,
+                    FlashOp::WipeAll => true,
+                });
+                self.pending.push(op).map_err(|_| VaultError::StorageFault)
+            }
+        }
+    }
+}
+
+impl VaultStorage for BufferedVaultStorage {
+    fn load_key(&mut self, key: u8, out: &mut [u8]) -> Result<Option<usize>, VaultError> {
+        let found = match key {
+            KEY_META => self.meta.as_deref(),
+            KEY_CORE => self.core.as_deref(),
+            k if (KEY_CONTACT_BASE..KEY_CONTACT_BASE + MAX_CONTACTS as u8).contains(&k) => {
+                self.contacts[(k - KEY_CONTACT_BASE) as usize].as_deref()
+            }
+            _ => None,
+        };
+        match found {
+            Some(bytes) => {
+                if bytes.len() > out.len() {
+                    return Err(VaultError::StorageFault);
+                }
+                out[..bytes.len()].copy_from_slice(bytes);
+                Ok(Some(bytes.len()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn save_key(&mut self, key: u8, data: &[u8]) -> Result<(), VaultError> {
+        match key {
+            KEY_META => {
+                let mut v = Vec::new();
+                v.extend_from_slice(data)
+                    .map_err(|_| VaultError::StorageFault)?;
+                self.meta = Some(v);
+            }
+            KEY_CORE => {
+                let mut v = Vec::new();
+                v.extend_from_slice(data)
+                    .map_err(|_| VaultError::StorageFault)?;
+                self.core = Some(v);
+            }
+            k if (KEY_CONTACT_BASE..KEY_CONTACT_BASE + MAX_CONTACTS as u8).contains(&k) => {
+                let idx = (k - KEY_CONTACT_BASE) as usize;
+                let mut v = Vec::new();
+                v.extend_from_slice(data)
+                    .map_err(|_| VaultError::StorageFault)?;
+                self.contacts[idx] = Some(v);
+            }
+            _ => return Err(VaultError::StorageFault),
+        }
+        self.queue_op(FlashOp::Save(key))
+    }
+
+    fn delete_key(&mut self, key: u8) -> Result<(), VaultError> {
+        match key {
+            KEY_META => self.meta = None,
+            KEY_CORE => self.core = None,
+            k if (KEY_CONTACT_BASE..KEY_CONTACT_BASE + MAX_CONTACTS as u8).contains(&k) => {
+                self.contacts[(k - KEY_CONTACT_BASE) as usize] = None;
+            }
+            _ => {}
+        }
+        self.queue_op(FlashOp::Delete(key))
+    }
+
+    fn wipe_all(&mut self) -> Result<(), VaultError> {
+        self.meta = None;
+        self.core = None;
+        for c in &mut self.contacts {
+            if let Some(ref mut v) = c {
+                v.zeroize();
+            }
+            *c = None;
+        }
+        self.queue_op(FlashOp::WipeAll)
+    }
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct UnlockedVault {
+    kek: [u8; 32],
+    pub core: VaultCore,
+    pub contacts: [Option<ContactRecord>; MAX_CONTACTS],
+}
+
+impl UnlockedVault {
+    pub fn empty() -> Self {
+        Self {
+            kek: [0u8; 32],
+            core: VaultCore::empty(),
+            contacts: core::array::from_fn(|_| None),
+        }
+    }
+
+    pub fn clear_and_zeroize(&mut self) {
+        self.kek.zeroize();
+        self.core.label.clear();
+        self.core.ed25519_secret.zeroize();
+        if let Some(ref mut k) = self.core.mesh_rf_key {
+            k.zeroize();
+        }
+        self.core.mesh_rf_key = None;
+        self.core.rf_defaults = RfDefaults::default();
+        for slot in &mut self.contacts {
+            *slot = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultStatus {
+    Unprovisioned,
+    Locked,
+    Unlocked,
+    WipedOrFaulted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlockOutcome {
+    Unlocked { contacts_count: usize },
+}
+
+/// Manages boot metadata, PIN/Argon2id unlocking, duress wipe, brute-force auto-wipe,
+/// and AEAD encryption of all sensitive node and Double Ratchet state.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct VaultManager {
+    chip_uid: [u8; 8],
+    #[zeroize(skip)]
+    meta: Option<VaultMeta>,
+    #[zeroize(skip)]
+    is_unlocked: bool,
+    unlocked_buf: UnlockedVault,
+    #[zeroize(skip)]
+    storage_fault: bool,
+}
+
+impl VaultManager {
+    pub fn load_from_storage(chip_uid: [u8; 8], storage: &mut impl VaultStorage) -> Self {
+        let mut buf = [0u8; META_LEN];
+        match storage.load_key(KEY_META, &mut buf) {
+            Ok(Some(len)) => match VaultMeta::from_bytes(&buf[..len]) {
+                Ok(meta) => Self {
+                    chip_uid,
+                    meta: Some(meta),
+                    is_unlocked: false,
+                    unlocked_buf: UnlockedVault::empty(),
+                    storage_fault: false,
+                },
+                Err(_) => Self {
+                    chip_uid,
+                    meta: None,
+                    is_unlocked: false,
+                    unlocked_buf: UnlockedVault::empty(),
+                    storage_fault: true,
+                },
+            },
+            Ok(None) => Self {
+                chip_uid,
+                meta: None,
+                is_unlocked: false,
+                unlocked_buf: UnlockedVault::empty(),
+                storage_fault: false,
+            },
+            Err(_) => Self {
+                chip_uid,
+                meta: None,
+                is_unlocked: false,
+                unlocked_buf: UnlockedVault::empty(),
+                storage_fault: true,
+            },
+        }
+    }
+
+    pub fn status(&self) -> VaultStatus {
+        if self.storage_fault {
+            return VaultStatus::WipedOrFaulted;
+        }
+        match (&self.meta, self.is_unlocked) {
+            (None, _) => VaultStatus::Unprovisioned,
+            (Some(_), false) => VaultStatus::Locked,
+            (Some(_), true) => VaultStatus::Unlocked,
+        }
+    }
+
+    pub fn meta(&self) -> Option<&VaultMeta> {
+        self.meta.as_ref()
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.is_unlocked
+    }
+
+    pub fn unlocked(&self) -> Option<&UnlockedVault> {
+        if self.is_unlocked {
+            Some(&self.unlocked_buf)
+        } else {
+            None
+        }
+    }
+
+    pub fn unlocked_mut(&mut self) -> Option<&mut UnlockedVault> {
+        if self.is_unlocked {
+            Some(&mut self.unlocked_buf)
+        } else {
+            None
+        }
+    }
+
+    /// Provisions a brand-new encrypted vault (fails if already provisioned unless wiped first).
+    pub fn provision(
+        &mut self,
+        label: &str,
+        pin: &[u8],
+        duress_pin: Option<&[u8]>,
+        relay_while_locked: bool,
+        storage: &mut impl VaultStorage,
+        rng: &mut EntropyPool,
+    ) -> Result<(), VaultError> {
+        if self.meta.is_some() && !self.storage_fault {
+            return Err(VaultError::AlreadyProvisioned);
+        }
+        if label.is_empty() || label.len() > MAX_LABEL_LEN || pin.len() < 4 {
+            return Err(VaultError::InvalidInput);
+        }
+        if let Some(dp) = duress_pin {
+            if dp.len() < 4 || ct_eq(dp, pin) {
+                return Err(VaultError::InvalidInput);
+            }
+        }
+
+        let mut lbl = String::<MAX_LABEL_LEN>::new();
+        lbl.push_str(label).map_err(|_| VaultError::InvalidInput)?;
+
+        let mut salt = [0u8; 32];
+        let mut ed_secret = [0u8; 32];
+        rng.fill_bytes_checked(&mut salt)?;
+        rng.fill_bytes_checked(&mut ed_secret)?;
+
+        let mut kek = derive_vault_kek(pin, &salt, &self.chip_uid)?;
+        let (duress_enabled, duress_verifier) = if let Some(dp) = duress_pin {
+            (true, derive_duress_verifier(dp, &salt, &self.chip_uid)?)
+        } else {
+            (false, [0u8; 32])
+        };
+
+        let meta = VaultMeta {
+            salt,
+            failed_unlock_count: 0,
+            max_failed_unlocks: DEFAULT_MAX_FAILED_UNLOCKS,
+            duress_enabled,
+            duress_verifier,
+            relay_while_locked,
+            armed_next_boot: false,
+        };
+
+        let core = VaultCore {
+            label: lbl,
+            ed25519_secret: ed_secret,
+            mesh_rf_key: None,
+            rf_defaults: RfDefaults::default(),
+        };
+        ed_secret.zeroize();
+
+        storage.wipe_all()?;
+        storage.save_key(KEY_META, &meta.to_bytes())?;
+        save_encrypted_core(&kek, &core, storage, rng)?;
+
+        self.meta = Some(meta);
+        self.storage_fault = false;
+        self.is_unlocked = false;
+        self.unlocked_buf.clear_and_zeroize();
+        self.unlocked_buf.kek = kek;
+        kek.zeroize();
+        self.unlocked_buf.core = core;
+        self.is_unlocked = true;
+        Ok(())
+    }
+
+    /// Attempts to unlock the vault using Argon2id.
+    /// - Silent Duress PIN match erases real vault & provisions a clean empty decoy.
+    /// - Wrong PIN increments persisted `failed_unlock_count` and wipes flash at threshold.
+    pub fn unlock(
+        &mut self,
+        pin: &[u8],
+        storage: &mut impl VaultStorage,
+        rng: &mut EntropyPool,
+    ) -> Result<UnlockOutcome, VaultError> {
+        if self.storage_fault {
+            return Err(VaultError::StorageFault);
+        }
+        let meta = self.meta.ok_or(VaultError::NotProvisioned)?;
+
+        // 1. Check silent Duress PIN first in constant time.
+        if meta.duress_enabled {
+            let candidate_duress = derive_duress_verifier(pin, &meta.salt, &self.chip_uid)?;
+            if ct_eq(&candidate_duress, &meta.duress_verifier) {
+                let mut decoy_label = String::<MAX_LABEL_LEN>::new();
+                let _ = decoy_label.push_str("NODE");
+                let mut fresh_salt = [0u8; 32];
+                let mut fresh_ed = [0u8; 32];
+                rng.fill_bytes_checked(&mut fresh_salt)?;
+                rng.fill_bytes_checked(&mut fresh_ed)?;
+                let mut decoy_kek = derive_vault_kek(pin, &fresh_salt, &self.chip_uid)?;
+                let decoy_meta = VaultMeta {
+                    salt: fresh_salt,
+                    failed_unlock_count: 0,
+                    max_failed_unlocks: meta.max_failed_unlocks,
+                    duress_enabled: false,
+                    duress_verifier: [0u8; 32],
+                    relay_while_locked: meta.relay_while_locked,
+                    armed_next_boot: false,
+                };
+                let decoy_core = VaultCore {
+                    label: decoy_label,
+                    ed25519_secret: fresh_ed,
+                    mesh_rf_key: None,
+                    rf_defaults: RfDefaults::default(),
+                };
+                fresh_ed.zeroize();
+
+                storage.wipe_all()?;
+                storage.save_key(KEY_META, &decoy_meta.to_bytes())?;
+                save_encrypted_core(&decoy_kek, &decoy_core, storage, rng)?;
+
+                self.meta = Some(decoy_meta);
+                self.is_unlocked = false;
+                self.unlocked_buf.clear_and_zeroize();
+                self.unlocked_buf.kek = decoy_kek;
+                decoy_kek.zeroize();
+                self.unlocked_buf.core = decoy_core;
+                self.is_unlocked = true;
+                return Ok(UnlockOutcome::Unlocked { contacts_count: 0 });
+            }
+        }
+
+        // 2. Derive real KEK and try AEAD decryption of VaultCore.
+        let mut kek = derive_vault_kek(pin, &meta.salt, &self.chip_uid)?;
+        let core = match load_encrypted_core(&kek, storage) {
+            Ok(c) => c,
+            Err(VaultError::UnlockFailed) => {
+                kek.zeroize();
+                let mut next_meta = meta;
+                next_meta.failed_unlock_count = next_meta.failed_unlock_count.saturating_add(1);
+                if next_meta.failed_unlock_count >= next_meta.max_failed_unlocks {
+                    storage.wipe_all()?;
+                    self.meta = None;
+                    self.is_unlocked = false;
+                    self.unlocked_buf.clear_and_zeroize();
+                    return Err(VaultError::VaultWiped);
+                }
+                storage.save_key(KEY_META, &next_meta.to_bytes())?;
+                self.meta = Some(next_meta);
+                return Err(VaultError::UnlockFailed);
+            }
+            Err(e) => {
+                kek.zeroize();
+                return Err(e);
+            }
+        };
+
+        // 3. Reset failed_unlock_count on successful unlock if non-zero.
+        if meta.failed_unlock_count != 0 {
+            let mut clean_meta = meta;
+            clean_meta.failed_unlock_count = 0;
+            storage.save_key(KEY_META, &clean_meta.to_bytes())?;
+            self.meta = Some(clean_meta);
+        }
+
+        // 4. Decrypt all active contact slots directly into in-place `.bss` storage.
+        self.is_unlocked = false;
+        self.unlocked_buf.clear_and_zeroize();
+        self.unlocked_buf.kek = kek;
+        kek.zeroize();
+        self.unlocked_buf.core = core;
+        let mut count = 0;
+        for slot in 0..MAX_CONTACTS {
+            match load_encrypted_contact(&self.unlocked_buf.kek, slot as u8, storage) {
+                Ok(Some(rec)) => {
+                    self.unlocked_buf.contacts[slot] = Some(rec);
+                    count += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.unlocked_buf.clear_and_zeroize();
+                    return Err(e);
+                }
+            }
+        }
+
+        self.is_unlocked = true;
+        Ok(UnlockOutcome::Unlocked {
+            contacts_count: count,
+        })
+    }
+
+    pub fn lock(&mut self) {
+        self.is_unlocked = false;
+        self.unlocked_buf.clear_and_zeroize();
+    }
+
+    pub fn panic_wipe(&mut self, storage: &mut impl VaultStorage) -> Result<(), VaultError> {
+        self.is_unlocked = false;
+        self.unlocked_buf.clear_and_zeroize();
+        self.meta = None;
+        self.storage_fault = false;
+        storage.wipe_all()
+    }
+
+    pub fn update_meta(
+        &mut self,
+        meta: VaultMeta,
+        storage: &mut impl VaultStorage,
+    ) -> Result<(), VaultError> {
+        storage.save_key(KEY_META, &meta.to_bytes())?;
+        self.meta = Some(meta);
+        Ok(())
+    }
+
+    pub fn save_core(
+        &mut self,
+        storage: &mut impl VaultStorage,
+        rng: &mut EntropyPool,
+    ) -> Result<(), VaultError> {
+        let u = self.unlocked().ok_or(VaultError::Locked)?;
+        save_encrypted_core(&u.kek, &u.core, storage, rng)
+    }
+
+    pub fn save_contact(
+        &mut self,
+        slot: usize,
+        storage: &mut impl VaultStorage,
+        rng: &mut EntropyPool,
+    ) -> Result<(), VaultError> {
+        let u = self.unlocked().ok_or(VaultError::Locked)?;
+        let rec = u.contacts.get(slot).and_then(|c| c.as_ref()).ok_or(VaultError::ContactNotFound)?;
+        save_encrypted_contact(&u.kek, slot as u8, rec, storage, rng)
+    }
+
+    pub fn delete_contact(
+        &mut self,
+        slot: usize,
+        storage: &mut impl VaultStorage,
+    ) -> Result<(), VaultError> {
+        let u = self.unlocked_mut().ok_or(VaultError::Locked)?;
+        if slot >= MAX_CONTACTS || u.contacts[slot].is_none() {
+            return Err(VaultError::ContactNotFound);
+        }
+        u.contacts[slot] = None;
+        storage.delete_key(KEY_CONTACT_BASE + slot as u8)
+    }
+}
+
+fn save_encrypted_core(
+    kek: &[u8; 32],
+    core: &VaultCore,
+    storage: &mut impl VaultStorage,
+    rng: &mut EntropyPool,
+) -> Result<(), VaultError> {
+    let mut nonce = [0u8; 12];
+    rng.fill_bytes_checked(&mut nonce)?;
+    let mut buf = [0u8; 12 + CORE_PLAIN_LEN + 16];
+    buf[0..12].copy_from_slice(&nonce);
+    buf[12..12 + CORE_PLAIN_LEN].copy_from_slice(&core.to_bytes());
+    let cipher = ChaCha20Poly1305::new(kek.into());
+    let aad = [b'A', b'E', b'G', b'V', KEY_CORE, CORE_VERSION];
+    let tag = cipher
+        .encrypt_in_place_detached(
+            Nonce::from_slice(&nonce),
+            &aad,
+            &mut buf[12..12 + CORE_PLAIN_LEN],
+        )
+        .map_err(|_| VaultError::StorageFault)?;
+    buf[12 + CORE_PLAIN_LEN..].copy_from_slice(tag.as_slice());
+    let res = storage.save_key(KEY_CORE, &buf);
+    buf.zeroize();
+    res
+}
+
+fn load_encrypted_core(
+    kek: &[u8; 32],
+    storage: &mut impl VaultStorage,
+) -> Result<VaultCore, VaultError> {
+    let mut buf = [0u8; 12 + CORE_PLAIN_LEN + 16];
+    let len = storage
+        .load_key(KEY_CORE, &mut buf)?
+        .ok_or(VaultError::StorageFault)?;
+    if len != buf.len() {
+        return Err(VaultError::StorageFault);
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&buf[0..12]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&buf[12 + CORE_PLAIN_LEN..]);
+    let cipher = ChaCha20Poly1305::new(kek.into());
+    let aad = [b'A', b'E', b'G', b'V', KEY_CORE, CORE_VERSION];
+    if cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(&nonce),
+            &aad,
+            &mut buf[12..12 + CORE_PLAIN_LEN],
+            Tag::from_slice(&tag),
+        )
+        .is_err()
+    {
+        buf.zeroize();
+        return Err(VaultError::UnlockFailed);
+    }
+    let core = VaultCore::from_bytes(&buf[12..12 + CORE_PLAIN_LEN]);
+    buf.zeroize();
+    core
+}
+
+fn save_encrypted_contact(
+    kek: &[u8; 32],
+    slot: u8,
+    rec: &ContactRecord,
+    storage: &mut impl VaultStorage,
+    rng: &mut EntropyPool,
+) -> Result<(), VaultError> {
+    let mut nonce = [0u8; 12];
+    rng.fill_bytes_checked(&mut nonce)?;
+    let mut buf = [0u8; MAX_RECORD_BYTES];
+    buf[0..12].copy_from_slice(&nonce);
+    buf[12..12 + CONTACT_PLAIN_LEN].copy_from_slice(&rec.to_bytes());
+    let key_id = KEY_CONTACT_BASE + slot;
+    let cipher = ChaCha20Poly1305::new(kek.into());
+    let aad = [b'A', b'E', b'G', b'V', key_id, CONTACT_VERSION];
+    let tag = cipher
+        .encrypt_in_place_detached(
+            Nonce::from_slice(&nonce),
+            &aad,
+            &mut buf[12..12 + CONTACT_PLAIN_LEN],
+        )
+        .map_err(|_| VaultError::StorageFault)?;
+    buf[12 + CONTACT_PLAIN_LEN..].copy_from_slice(tag.as_slice());
+    let res = storage.save_key(key_id, &buf);
+    buf.zeroize();
+    res
+}
+
+fn load_encrypted_contact(
+    kek: &[u8; 32],
+    slot: u8,
+    storage: &mut impl VaultStorage,
+) -> Result<Option<ContactRecord>, VaultError> {
+    let key_id = KEY_CONTACT_BASE + slot;
+    let mut buf = [0u8; MAX_RECORD_BYTES];
+    let Some(len) = storage.load_key(key_id, &mut buf)? else {
+        return Ok(None);
+    };
+    if len != MAX_RECORD_BYTES {
+        return Err(VaultError::StorageFault);
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&buf[0..12]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&buf[12 + CONTACT_PLAIN_LEN..]);
+    let cipher = ChaCha20Poly1305::new(kek.into());
+    let aad = [b'A', b'E', b'G', b'V', key_id, CONTACT_VERSION];
+    if cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(&nonce),
+            &aad,
+            &mut buf[12..12 + CONTACT_PLAIN_LEN],
+            Tag::from_slice(&tag),
+        )
+        .is_err()
+    {
+        buf.zeroize();
+        return Err(VaultError::StorageFault);
+    }
+    let rec = ContactRecord::from_bytes(&buf[12..12 + CONTACT_PLAIN_LEN])?;
+    buf.zeroize();
+    Ok(Some(rec))
+}

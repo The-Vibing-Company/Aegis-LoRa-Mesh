@@ -6,6 +6,7 @@ export type SseConnectionState = "live" | "reconnecting" | "disconnected" | "aut
 export interface HealthResponse {
   ok: boolean;
   version: string;
+  app_version?: string;
   boards: number;
   bootsel_count?: number;
 }
@@ -16,6 +17,7 @@ export interface BoardMeta {
   realpath: string;
   by_id?: string | null;
   label: string;
+  firmware_label?: string;
   buffered_events: number;
   last_seq: number;
 }
@@ -50,6 +52,7 @@ export interface BoardStatus {
   locked?: boolean;
   locked_out_wiped?: boolean;
   label: string;
+  firmware_label?: string;
   radio_available?: boolean;
   radio_version?: number;
   radio_dio0_ok?: boolean;
@@ -177,8 +180,10 @@ export type SseEventType =
   | "tx_result"
   | "vault_locked"
   | "boards_changed"
+  | "board_renamed"
   | "bootsel_changed"
   | "flash_progress"
+  | "update_progress"
   | "message_recorded"
   | "alias_updated";
 
@@ -206,4 +211,58 @@ export interface ToastItem {
   tone: "info" | "success" | "warn" | "error";
   title: string;
   detail?: string;
+}
+
+export interface UpdateStatusInfo {
+  ok?: boolean;
+  version: string;
+  install_kind: "zipapp" | "binary" | "deb" | "source" | string;
+  executable_path: string;
+  can_self_update: boolean;
+  update_hint: string;
+  default_repo?: string;
+}
+
+export interface UpdateCheckResponse {
+  ok: boolean;
+  repo: string;
+  current_version: string;
+  latest_version: string;
+  tag: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes?: string;
+  published_at?: string;
+  asset_name?: string | null;
+  asset_url?: string | null;
+  asset_size?: number | null;
+  sha256sums_url?: string | null;
+  deb_url?: string | null;
+  deb_name?: string | null;
+  install_kind: string;
+  executable_path: string;
+  can_self_update: boolean;
+  update_hint: string;
+}
+
+export interface UpdateApplyResponse {
+  ok: boolean;
+  updated: boolean;
+  already_up_to_date?: boolean;
+  old_version: string;
+  new_version: string;
+  tag: string;
+  asset_name?: string;
+  sha256?: string;
+  installed_path: string;
+  install_kind: string;
+  restart_required: boolean;
+  restarting?: boolean;
+  release_url?: string;
+}
+
+export interface UpdateProgressStep {
+  stage: string;
+  detail: string;
+  ts_ms: number;
 }

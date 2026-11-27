@@ -478,6 +478,41 @@ class AegisApiClient:
             )
         )
 
+    def rename_board(self, board: str, name: str) -> dict[str, Any]:
+        return _unwrap_result(
+            self.request(
+                "PATCH",
+                f"/v1/boards/{board}/name",
+                {"name": name},
+            )
+        )
+
+    def update_status(self) -> dict[str, Any]:
+        return self.request("GET", "/v1/update/status")
+
+    def check_update(self, repo: str | None = None) -> dict[str, Any]:
+        path = "/v1/update/check"
+        if repo:
+            path = f"{path}?{urlencode({'repo': repo})}"
+        return self.request("GET", path, timeout_s=max(self._timeout_s, 20.0))
+
+    def apply_update(
+        self,
+        repo: str | None = None,
+        *,
+        force: bool = False,
+        restart: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"force": bool(force), "restart": bool(restart)}
+        if repo:
+            body["repo"] = repo
+        return self.request(
+            "POST",
+            "/v1/update/apply",
+            body,
+            timeout_s=max(self._timeout_s, 90.0),
+        )
+
     def pair_local(
         self,
         board_a: str,

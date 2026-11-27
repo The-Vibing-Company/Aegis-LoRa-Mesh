@@ -4,6 +4,7 @@ import { isBoardUnlocked, isDio0Ok, msgKey, useStation } from "../store.ts";
 import type { Contact } from "../types.ts";
 import {
   IconChat,
+  IconEdit,
   IconFlash,
   IconLock,
   IconPair,
@@ -20,8 +21,29 @@ export function NodesView() {
   const [aliasDraft, setAliasDraft] = createSignal("");
   const [confirmDeleteCid, setConfirmDeleteCid] = createSignal<number | null>(null);
   const [busyCid, setBusyCid] = createSignal<number | null>(null);
+  const [editingBid, setEditingBid] = createSignal<string | null>(null);
+  const [boardNameDraft, setBoardNameDraft] = createSignal("");
+  const [busyBid, setBusyBid] = createSignal<string | null>(null);
 
   const unlocked = () => isBoardUnlocked(station.activeStatus());
+
+  const startBoardRename = (bid: string, currentName: string) => {
+    setEditingBid(bid);
+    setBoardNameDraft(currentName);
+  };
+
+  const commitBoardRename = async (bid: string, nextName?: string) => {
+    setBusyBid(bid);
+    try {
+      const value = nextName !== undefined ? nextName : boardNameDraft().trim();
+      await station.renameBoard(bid, value);
+      setEditingBid(null);
+    } catch (err) {
+      station.pushToast("error", "Board rename failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyBid(null);
+    }
+  };
 
   const filteredContacts = createMemo(() => {
     const q = filter().trim().toLowerCase();
@@ -168,10 +190,66 @@ export function NodesView() {
                         <div class="mui-node-name">{name()}</div>
                         <div class="mono mui-node-sub">{b.port}</div>
                       </div>
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        title="Rename board"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          startBoardRename(b.board_id, name());
+                        }}
+                      >
+                        <IconEdit size={12} />
+                      </button>
                       <Show when={isSelected()}>
                         <span class="pill pill-mint">Active</span>
                       </Show>
                     </div>
+                    <Show when={editingBid() === b.board_id}>
+                      <form
+                        class="row-gap"
+                        style={{ "margin-top": "8px" }}
+                        onClick={(e) => e.stopPropagation()}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void commitBoardRename(b.board_id);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          class="input input-sm"
+                          style={{ "max-width": "200px" }}
+                          maxlength={32}
+                          placeholder="Custom board name"
+                          value={boardNameDraft()}
+                          onInput={(e) => setBoardNameDraft(e.currentTarget.value)}
+                        />
+                        <button
+                          type="submit"
+                          class="btn btn-xs btn-mint"
+                          disabled={busyBid() === b.board_id}
+                        >
+                          Save
+                        </button>
+                        <Show when={b.firmware_label && b.label !== b.firmware_label}>
+                          <button
+                            type="button"
+                            class="btn btn-xs"
+                            disabled={busyBid() === b.board_id}
+                            onClick={() => void commitBoardRename(b.board_id, "")}
+                          >
+                            Reset
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() => setEditingBid(null)}
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    </Show>
                     <div class="indicator-row">
                       <span class={["pill", isOpen() ? "pill-mint" : "pill-amber"]}>
                         {isOpen() ? <IconUnlock size={11} /> : <IconLock size={11} />}

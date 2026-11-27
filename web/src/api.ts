@@ -16,6 +16,9 @@ import type {
   SseConnectionState,
   SseEvent,
   TimeSyncAllResponse,
+  UpdateApplyResponse,
+  UpdateCheckResponse,
+  UpdateStatusInfo,
 } from "./types.ts";
 
 export class ApiError extends Error {
@@ -465,6 +468,40 @@ export const api = {
     return unwrap(res);
   },
 
+  async renameBoard(
+    boardId: string,
+    name: string
+  ): Promise<{ board_id: string; label: string; firmware_label: string }> {
+    const res = await request<
+      ApiEnvelope<{ board_id: string; label: string; firmware_label: string }>
+    >("PATCH", `/v1/boards/${encodeURIComponent(boardId)}/name`, { name });
+    return unwrap(res);
+  },
+
+  updateStatus(): Promise<UpdateStatusInfo> {
+    return request<UpdateStatusInfo>("GET", "/v1/update/status");
+  },
+
+  checkUpdate(repo?: string): Promise<UpdateCheckResponse> {
+    const q = repo ? `?repo=${encodeURIComponent(repo)}` : "";
+    return request<UpdateCheckResponse>("GET", `/v1/update/check${q}`, undefined, {
+      timeoutMs: 25_000,
+    });
+  },
+
+  applyUpdate(payload?: {
+    repo?: string;
+    force?: boolean;
+    restart?: boolean;
+  }): Promise<UpdateApplyResponse> {
+    return request<UpdateApplyResponse>(
+      "POST",
+      "/v1/update/apply",
+      payload ?? {},
+      { timeoutMs: 95_000 }
+    );
+  },
+
   async bootsel(boardId: string): Promise<void> {
     await request("POST", `/v1/boards/${encodeURIComponent(boardId)}/bootsel`, {});
   },
@@ -479,8 +516,10 @@ const SSE_EVENT_NAMES = [
   "tx_result",
   "vault_locked",
   "boards_changed",
+  "board_renamed",
   "bootsel_changed",
   "flash_progress",
+  "update_progress",
   "message_recorded",
   "alias_updated",
 ] as const;

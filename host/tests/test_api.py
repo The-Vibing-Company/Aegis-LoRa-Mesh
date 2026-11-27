@@ -623,6 +623,62 @@ class TestApiAndServer(unittest.TestCase):
                 server.shutdown()
                 registry.close_all()
 
+    def test_custom_board_naming_persistence_and_long_provision_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            sock_path = tmp_dir / "aegisd.sock"
+            tok_path = tmp_dir / "api.token"
+            link, thr, seen = _pipe_mock_board("hw-alice")
+            registry = BoardRegistry()
+            registry.add_board("board_1", link, port="/dev/ttyACM0", realpath="/dev/ttyACM0", label="hw-alice")
+            server = AegisApiServer(registry, socket_path=sock_path, token_file=tok_path, auto_hotplug=False)
+            server.start()
+            try:
+                client = AegisApiClient(socket_path=sock_path, token_file=tok_path)
+                renamed = client.rename_board("board_1", "Rooftop Relay North")
+                self.assertEqual(renamed["label"], "Rooftop Relay North")
+                self.assertEqual(renamed["firmware_label"], "hw-alice")
+
+                # Status preserves the custom name even though firmware reports hw-alice
+                st = client.status("board_1")
+                self.assertEqual(st["label"], "Rooftop Relay North")
+                self.assertEqual(st["firmware_label"], "hw-alice")
+
+                # Persisted on disk with 0600 permissions
+                names_file = tmp_dir / "board_names.json"
+                self.assertTrue(names_file.is_file())
+                self.assertEqual(stat.S_IMODE(names_file.stat().st_mode), 0o600)
+
+                # Reject names > 32 chars
+                with self.assertRaises(AegisApiError) as ctx:
+                    client.rename_board("board_1", "X" * 33)
+                self.assertEqual(ctx.exception.status_code, 400)
+
+                # Reset back to firmware label with empty name
+                reset = client.rename_board("board_1", "")
+                self.assertEqual(reset["label"], "hw-alice")
+
+                # Provisioning with a >16-byte label sends <=16 bytes to firmware and saves full name
+                long_name = "Emergency Command Station 01"
+                prov = client.provision("board_1", label=long_name, pin="1234")
+                self.assertEqual(prov["label"], long_name)
+                prov_req = next(r for r in seen if r["cmd"] == "provision")
+                self.assertLessEqual(len(prov_req["label"].encode("utf-8")), 16)
+            finally:
+                server.shutdown()
+                registry.close_all()
+                thr.join(timeout=2.0)
+
+            # New BoardRegistry loading board_names.json picks up persisted full name automatically
+            link2, thr2, _ = _pipe_mock_board("Emergency Comman")
+            try:
+                reg2 = BoardRegistry(names_path=tmp_dir / "board_names.json")
+                board2 = reg2.add_board("board_1", link2, port="/dev/ttyACM3", realpath="/dev/ttyACM3", label="Emergency Comman")
+                self.assertEqual(board2.label, "Emergency Command Station 01")
+            finally:
+                reg2.close_all()
+                thr2.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,10 +11,13 @@
   },
   "dependencies": {
     "@solidjs/web": "^2.0.4",
+    "jsqr": "^1.4.0",
+    "qrcode": "^1.5.4",
     "solid-js": "^2.0.4"
   },
   "devDependencies": {
     "@solidjs/vite-plugin": "^3.0.1",
+    "@types/qrcode": "^1.5.6",
     "typescript": "^5.8.3",
     "vite": "^8.0.0"
   }

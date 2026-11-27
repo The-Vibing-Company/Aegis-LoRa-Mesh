@@ -6,7 +6,9 @@ cd "$ROOT_DIR"
 
 REPO_NAME="${REPO_NAME:-AEGIS-LoRa}"
 VISIBILITY="${VISIBILITY:---public}"
-VERSION="${VERSION:-0.1.0}"
+if [[ -z "${VERSION:-}" ]]; then
+  VERSION="$(PYTHONPATH="$ROOT_DIR/host" python3 -c 'import aegis_host; print(aegis_host.__version__)')"
+fi
 VERSION="${VERSION#v}"
 TAG="v${VERSION}"
 REBUILD=0

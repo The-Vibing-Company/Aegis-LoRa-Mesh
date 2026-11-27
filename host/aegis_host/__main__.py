@@ -54,6 +54,7 @@ from .tui import (
     validate_tx_power,
 )
 from .uf2 import Uf2Error, convert_elf_to_uf2, verify_uf2
+from .updater import UpdateError, apply_ota_update, check_for_update, detect_install_info
 from .vault_history import EncryptedVaultHistory, EphemeralHistory
 
 
@@ -709,6 +710,55 @@ def _cmd_flash(args: argparse.Namespace) -> int:
     return 0 if not result["failed"] else 1
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    try:
+        if args.check:
+            report = check_for_update(repo=args.repo)
+            _print_result(report, as_json=args.json)
+            if not args.json:
+                if report["update_available"]:
+                    print(
+                        f"\nUpdate available: v{report['current_version']} -> {report['tag']} ({report['release_url']})"
+                    )
+                else:
+                    print(f"\nAlready on latest version (v{report['current_version']}).")
+            return 0
+
+        if not args.yes and not args.json and sys.stdin.isatty():
+            preview = check_for_update(repo=args.repo)
+            if not preview["update_available"] and not args.force:
+                print(f"AEGIS-LoRa v{preview['current_version']} is already up to date (latest: {preview['tag']}).")
+                return 0
+            if not args.target and not preview["can_self_update"]:
+                print(preview["update_hint"], file=sys.stderr)
+                return 1
+            ans = input(
+                f"Download, verify SHA-256, and install {preview['tag']} to {args.target or preview['executable_path']}? [y/N]: "
+            ).strip().lower()
+            if ans not in ("y", "yes"):
+                print("Update cancelled.")
+                return 0
+
+        def _cli_upd(stage: str, detail: str) -> None:
+            if not args.json:
+                print(f"  [{stage}] {detail}")
+
+        result = apply_ota_update(
+            repo=args.repo,
+            target_path=args.target,
+            force=bool(args.force),
+            on_progress=_cli_upd,
+        )
+        _print_result(result, as_json=args.json)
+        return 0
+    except UpdateError as exc:
+        if args.json:
+            _print_result({"ok": False, "error": "UPDATE_ERROR", "detail": str(exc)}, as_json=True)
+        else:
+            print(f"Update error: {exc}", file=sys.stderr)
+        return 1
+
+
 def _cmd_tui(args: argparse.Namespace) -> int:
     if not args.direct and not args.ports and args.history == "ram":
         return _cmd_chat(args)
@@ -766,6 +816,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aegis",
         description="AEGIS-LoRa zero-key thin host CLI & station console",
+    )
+    from . import __version__
+
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"aegis-lora {__version__}",
     )
     parser.add_argument(
         "--port",
@@ -921,6 +979,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_flash.add_argument("--socket", default=str(DEFAULT_SOCKET_PATH), help="Unix socket path")
     p_flash.add_argument("--token-file", default=str(DEFAULT_TOKEN_PATH), help="Bearer token path")
 
+    p_upd = sub.add_parser("update", parents=[sub_common], help="Check for or install SHA-256 verified OTA updates from GitHub Releases")
+    p_upd.add_argument("--check", action="store_true", help="Only check latest release without modifying files")
+    p_upd.add_argument("--repo", default=None, help="GitHub OWNER/REPO (default: fedoragobrowse-design/AEGIS-LoRa)")
+    p_upd.add_argument("--force", action="store_true", help="Reinstall even if already on latest version")
+    p_upd.add_argument("--target", default=None, help="Explicit executable output path to install/replace")
+    p_upd.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
+
     p_srv = sub.add_parser(
         "serve",
         parents=[sub_common],
@@ -969,6 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
         "chat": _cmd_chat,
         "app": _cmd_app,
         "flash": _cmd_flash,
+        "update": _cmd_update,
     }
     try:
         return handlers[args.command](args)

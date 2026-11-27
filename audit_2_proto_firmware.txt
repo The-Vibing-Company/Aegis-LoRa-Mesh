@@ -1,0 +1,3501 @@
+==> crates/aegis-proto/src/fhss.rs <==
+use aegis_crypto::kdf::blake3_keyed_chunks;
+
+/// US 915 MHz ISM band parameters (50 non-overlapping 500 kHz channels).
+pub const FIXED_FREQ_HZ: u32 = 915_000_000;
+pub const FHSS_NUM_CHANNELS: u8 = 50;
+pub const FHSS_BASE_FREQ_HZ: u32 = 902_500_000;
+pub const FHSS_CHANNEL_STEP_HZ: u32 = 500_000;
+pub const FHSS_SLOT_MS: u64 = 2_000;
+pub const FHSS_TX_GUARD_MS: u64 = 150;
+
+/// Returns the current 2-second FHSS slot index for `unix_ms`.
+#[inline]
+pub fn slot_for_unix_ms(unix_ms: u64) -> u64 {
+    unix_ms / FHSS_SLOT_MS
+}
+
+/// Computes the deterministic `(channel_index, frequency_hz)` for a given `mesh_rf_key` and slot.
+pub fn channel_for_slot(mesh_rf_key: &[u8; 32], slot: u64) -> (u8, u32) {
+    let digest = blake3_keyed_chunks(mesh_rf_key, &[b"AEGIS-FHSS-v2", &slot.to_be_bytes()]);
+    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let ch = (raw % (FHSS_NUM_CHANNELS as u32)) as u8;
+    let freq_hz = FHSS_BASE_FREQ_HZ + (ch as u32) * FHSS_CHANNEL_STEP_HZ;
+    (ch, freq_hz)
+}
+
+/// Returns `true` if there is enough time left in the current 2 s slot to start a TX cleanly.
+#[inline]
+pub fn can_tx_in_slot(unix_ms: u64) -> bool {
+    let elapsed_in_slot = unix_ms % FHSS_SLOT_MS;
+    FHSS_SLOT_MS - elapsed_in_slot >= FHSS_TX_GUARD_MS
+}
+
+/// Milliseconds until the next FHSS slot boundary.
+#[inline]
+pub fn ms_until_next_slot(unix_ms: u64) -> u64 {
+    FHSS_SLOT_MS - (unix_ms % FHSS_SLOT_MS)
+}
+
+==> crates/aegis-proto/src/frame.rs <==
+use aegis_crypto::csprng::EntropyPool;
+use chacha20poly1305::{
+    aead::{AeadInPlace, KeyInit},
+    ChaCha20Poly1305, Nonce, Tag,
+};
+use heapless::Vec;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::ProtoError;
+
+pub const FRAME_LEN: usize = 248;
+pub const PROTO_VER: u8 = 0x02;
+pub const MAX_HOPS: u8 = 2;
+
+pub const ENC_HDR_PLAIN_LEN: usize = 44;
+pub const TAG_LEN: usize = 16;
+pub const ENC_HDR_LEN: usize = ENC_HDR_PLAIN_LEN + TAG_LEN; // 60
+
+pub const ENC_BODY_PLAIN_LEN: usize = 156;
+pub const ENC_BODY_LEN: usize = ENC_BODY_PLAIN_LEN + TAG_LEN; // 172
+
+pub const MAX_TEXT_LEN: usize = 154;
+
+pub const MSG_TYPE_TEXT_DATA: u8 = 0x01;
+pub const MSG_TYPE_AUTH_ACK: u8 = 0x02;
+pub const MSG_TYPE_RATCHET_SYNC: u8 = 0x03;
+pub const MSG_TYPE_COVER_CHAFF: u8 = 0x04;
+
+/// Offsets inside the constant 248-byte wire frame.
+pub const OFF_ROUTING_TAG: usize = 0;
+pub const OFF_DEDUP_ID: usize = 8;
+pub const OFF_HOP_BUDGET: usize = 12;
+pub const OFF_PROTO_VER: usize = 13;
+pub const OFF_ENC_HDR: usize = 14;
+pub const OFF_ENC_BODY: usize = 74;
+pub const OFF_CRC16: usize = 246;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModemPreset {
+    Fast,
+    Balanced,
+    Long,
+}
+
+impl ModemPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Long => "long",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Fast),
+            1 => Some(Self::Balanced),
+            2 => Some(Self::Long),
+            _ => None,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Fast => 0,
+            Self::Balanced => 1,
+            Self::Long => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecryptedHeader {
+    pub dh_pub: [u8; 32],
+    pub pn: u32,
+    pub n: u32,
+    pub epoch: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub enum MessageBody {
+    TextData(#[zeroize(skip)] Vec<u8, MAX_TEXT_LEN>),
+    AuthAck {
+        acked_tag: [u8; 8],
+        acked_dedup: [u8; 4],
+        acked_n: u32,
+    },
+    RatchetSync,
+    CoverChaff,
+}
+
+/// Computes CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection, xorout 0).
+/// `"123456789"` produces `0x29B1`.
+pub fn crc16_ccitt_false(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Validates outer structural invariants (exact 248 B length, version 0x02, hop_budget <= 2, CRC-16).
+pub fn validate_outer_frame(raw: &[u8]) -> Result<&[u8; FRAME_LEN], ProtoError> {
+    if raw.len() != FRAME_LEN {
+        return Err(ProtoError::InvalidLength);
+    }
+    let frame: &[u8; FRAME_LEN] = raw.try_into().map_err(|_| ProtoError::InvalidLength)?;
+    if frame[OFF_PROTO_VER] != PROTO_VER {
+        return Err(ProtoError::InvalidVersion);
+    }
+    if frame[OFF_HOP_BUDGET] > MAX_HOPS {
+        return Err(ProtoError::InvalidHops);
+    }
+    let expected_crc = crc16_ccitt_false(&frame[..OFF_CRC16]);
+    let actual_crc = u16::from_be_bytes([frame[OFF_CRC16], frame[OFF_CRC16 + 1]]);
+    if expected_crc != actual_crc {
+        return Err(ProtoError::InvalidCrc);
+    }
+    Ok(frame)
+}
+
+/// Decrements `hop_budget` by 1 and recomputes the outer CRC-16 without touching ciphertext.
+pub fn decrement_hop_and_recompute_crc(frame: &mut [u8; FRAME_LEN]) -> Result<(), ProtoError> {
+    if frame[OFF_HOP_BUDGET] == 0 {
+        return Err(ProtoError::InvalidHops);
+    }
+    frame[OFF_HOP_BUDGET] -= 1;
+    let crc = crc16_ccitt_false(&frame[..OFF_CRC16]);
+    frame[OFF_CRC16..].copy_from_slice(&crc.to_be_bytes());
+    Ok(())
+}
+
+/// Seals a header + body into a uniform, constant-length 248-byte AEAD wire frame.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_frame(
+    routing_tag: [u8; 8],
+    dedup_id: [u8; 4],
+    hop_budget: u8,
+    header_key: &[u8; 32],
+    message_key: &[u8; 32],
+    dh_pub: [u8; 32],
+    pn: u32,
+    n: u32,
+    epoch: u32,
+    body: &MessageBody,
+    rng: &mut EntropyPool,
+) -> Result<[u8; FRAME_LEN], ProtoError> {
+    if hop_budget > MAX_HOPS {
+        return Err(ProtoError::InvalidHops);
+    }
+    let mut frame = [0u8; FRAME_LEN];
+    frame[OFF_ROUTING_TAG..OFF_DEDUP_ID].copy_from_slice(&routing_tag);
+    frame[OFF_DEDUP_ID..OFF_HOP_BUDGET].copy_from_slice(&dedup_id);
+    frame[OFF_HOP_BUDGET] = hop_budget;
+    frame[OFF_PROTO_VER] = PROTO_VER;
+
+    // 1. Seal 44-byte header -> 60 bytes at OFF_ENC_HDR.
+    let mut hdr_plain = [0u8; ENC_HDR_PLAIN_LEN];
+    hdr_plain[0..32].copy_from_slice(&dh_pub);
+    hdr_plain[32..36].copy_from_slice(&pn.to_be_bytes());
+    hdr_plain[36..40].copy_from_slice(&n.to_be_bytes());
+    hdr_plain[40..44].copy_from_slice(&epoch.to_be_bytes());
+
+    let hdr_nonce_bytes = make_nonce(b"HDR\0", n);
+    let mut hdr_aad = [0u8; 13];
+    hdr_aad[0] = PROTO_VER;
+    hdr_aad[1..9].copy_from_slice(&routing_tag);
+    hdr_aad[9..13].copy_from_slice(&dedup_id);
+
+    let hdr_cipher = ChaCha20Poly1305::new(header_key.into());
+    let hdr_tag = hdr_cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&hdr_nonce_bytes), &hdr_aad, &mut hdr_plain)
+        .map_err(|_| ProtoError::AeadFailed)?;
+    frame[OFF_ENC_HDR..OFF_ENC_HDR + ENC_HDR_PLAIN_LEN].copy_from_slice(&hdr_plain);
+    frame[OFF_ENC_HDR + ENC_HDR_PLAIN_LEN..OFF_ENC_BODY].copy_from_slice(hdr_tag.as_slice());
+    hdr_plain.zeroize();
+
+    // 2. Seal 156-byte padded body -> 172 bytes at OFF_ENC_BODY.
+    let mut body_plain = [0u8; ENC_BODY_PLAIN_LEN];
+    rng.fill_bytes_checked(&mut body_plain)?;
+    match body {
+        MessageBody::TextData(text) => {
+            if text.is_empty() || text.len() > MAX_TEXT_LEN {
+                body_plain.zeroize();
+                return Err(ProtoError::TextTooLong);
+            }
+            body_plain[0] = MSG_TYPE_TEXT_DATA;
+            body_plain[1] = text.len() as u8;
+            body_plain[2..2 + text.len()].copy_from_slice(text);
+        }
+        MessageBody::AuthAck {
+            acked_tag,
+            acked_dedup,
+            acked_n,
+        } => {
+            body_plain[0] = MSG_TYPE_AUTH_ACK;
+            body_plain[1] = 16;
+            body_plain[2..10].copy_from_slice(acked_tag);
+            body_plain[10..14].copy_from_slice(acked_dedup);
+            body_plain[14..18].copy_from_slice(&acked_n.to_be_bytes());
+        }
+        MessageBody::RatchetSync => {
+            body_plain[0] = MSG_TYPE_RATCHET_SYNC;
+            body_plain[1] = 0;
+        }
+        MessageBody::CoverChaff => {
+            body_plain[0] = MSG_TYPE_COVER_CHAFF;
+            body_plain[1] = 0;
+        }
+    }
+
+    let body_nonce_bytes = make_nonce(b"MSG\0", n);
+    let mut body_aad = [0u8; 13 + TAG_LEN];
+    body_aad[..13].copy_from_slice(&hdr_aad);
+    body_aad[13..].copy_from_slice(hdr_tag.as_slice());
+
+    let body_cipher = ChaCha20Poly1305::new(message_key.into());
+    let body_tag = body_cipher
+        .encrypt_in_place_detached(
+            Nonce::from_slice(&body_nonce_bytes),
+            &body_aad,
+            &mut body_plain,
+        )
+        .map_err(|_| ProtoError::AeadFailed)?;
+    frame[OFF_ENC_BODY..OFF_ENC_BODY + ENC_BODY_PLAIN_LEN].copy_from_slice(&body_plain);
+    frame[OFF_ENC_BODY + ENC_BODY_PLAIN_LEN..OFF_CRC16].copy_from_slice(body_tag.as_slice());
+    body_plain.zeroize();
+
+    // 3. Outer CRC-16 over 0..246.
+    let crc = crc16_ccitt_false(&frame[..OFF_CRC16]);
+    frame[OFF_CRC16..].copy_from_slice(&crc.to_be_bytes());
+    Ok(frame)
+}
+
+/// Decrypts ONLY the 60-byte encrypted header first, returning `(DecryptedHeader, header_tag)`.
+pub fn open_header(
+    frame: &[u8; FRAME_LEN],
+    header_key: &[u8; 32],
+    expected_n: u32,
+) -> Result<(DecryptedHeader, [u8; TAG_LEN]), ProtoError> {
+    let mut hdr_buf = [0u8; ENC_HDR_PLAIN_LEN];
+    hdr_buf.copy_from_slice(&frame[OFF_ENC_HDR..OFF_ENC_HDR + ENC_HDR_PLAIN_LEN]);
+    let mut hdr_tag = [0u8; TAG_LEN];
+    hdr_tag.copy_from_slice(&frame[OFF_ENC_HDR + ENC_HDR_PLAIN_LEN..OFF_ENC_BODY]);
+
+    let hdr_nonce = make_nonce(b"HDR\0", expected_n);
+    let mut hdr_aad = [0u8; 13];
+    hdr_aad[0] = frame[OFF_PROTO_VER];
+    hdr_aad[1..9].copy_from_slice(&frame[OFF_ROUTING_TAG..OFF_DEDUP_ID]);
+    hdr_aad[9..13].copy_from_slice(&frame[OFF_DEDUP_ID..OFF_HOP_BUDGET]);
+
+    let cipher = ChaCha20Poly1305::new(header_key.into());
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(&hdr_nonce),
+            &hdr_aad,
+            &mut hdr_buf,
+            Tag::from_slice(&hdr_tag),
+        )
+        .map_err(|_| ProtoError::AeadFailed)?;
+
+    let mut dh_pub = [0u8; 32];
+    dh_pub.copy_from_slice(&hdr_buf[0..32]);
+    let pn = u32::from_be_bytes(hdr_buf[32..36].try_into().unwrap());
+    let n = u32::from_be_bytes(hdr_buf[36..40].try_into().unwrap());
+    let epoch = u32::from_be_bytes(hdr_buf[40..44].try_into().unwrap());
+    hdr_buf.zeroize();
+
+    if n != expected_n {
+        return Err(ProtoError::AeadFailed);
+    }
+
+    Ok((
+        DecryptedHeader {
+            dh_pub,
+            pn,
+            n,
+            epoch,
+        },
+        hdr_tag,
+    ))
+}
+
+/// Decrypts the 172-byte encrypted body using the derived one-time `message_key`.
+pub fn open_body(
+    frame: &[u8; FRAME_LEN],
+    message_key: &[u8; 32],
+    n: u32,
+    hdr_tag: &[u8; TAG_LEN],
+) -> Result<MessageBody, ProtoError> {
+    let mut body_buf = [0u8; ENC_BODY_PLAIN_LEN];
+    body_buf.copy_from_slice(&frame[OFF_ENC_BODY..OFF_ENC_BODY + ENC_BODY_PLAIN_LEN]);
+    let body_tag = &frame[OFF_ENC_BODY + ENC_BODY_PLAIN_LEN..OFF_CRC16];
+
+    let body_nonce = make_nonce(b"MSG\0", n);
+    let mut body_aad = [0u8; 13 + TAG_LEN];
+    body_aad[0] = frame[OFF_PROTO_VER];
+    body_aad[1..9].copy_from_slice(&frame[OFF_ROUTING_TAG..OFF_DEDUP_ID]);
+    body_aad[9..13].copy_from_slice(&frame[OFF_DEDUP_ID..OFF_HOP_BUDGET]);
+    body_aad[13..].copy_from_slice(hdr_tag);
+
+    let cipher = ChaCha20Poly1305::new(message_key.into());
+    let dec = cipher.decrypt_in_place_detached(
+        Nonce::from_slice(&body_nonce),
+        &body_aad,
+        &mut body_buf,
+        Tag::from_slice(body_tag),
+    );
+    if dec.is_err() {
+        body_buf.zeroize();
+        return Err(ProtoError::AeadFailed);
+    }
+
+    let msg_type = body_buf[0];
+    let len = body_buf[1] as usize;
+    let res = match msg_type {
+        MSG_TYPE_TEXT_DATA => {
+            if len == 0 || len > MAX_TEXT_LEN {
+                Err(ProtoError::InvalidBodyType)
+            } else {
+                let mut v = Vec::<u8, MAX_TEXT_LEN>::new();
+                v.extend_from_slice(&body_buf[2..2 + len])
+                    .map_err(|_| ProtoError::TextTooLong)?;
+                Ok(MessageBody::TextData(v))
+            }
+        }
+        MSG_TYPE_AUTH_ACK => {
+            if len != 16 {
+                Err(ProtoError::InvalidBodyType)
+            } else {
+                let mut acked_tag = [0u8; 8];
+                let mut acked_dedup = [0u8; 4];
+                acked_tag.copy_from_slice(&body_buf[2..10]);
+                acked_dedup.copy_from_slice(&body_buf[10..14]);
+                let acked_n = u32::from_be_bytes(body_buf[14..18].try_into().unwrap());
+                Ok(MessageBody::AuthAck {
+                    acked_tag,
+                    acked_dedup,
+                    acked_n,
+                })
+            }
+        }
+        MSG_TYPE_RATCHET_SYNC => Ok(MessageBody::RatchetSync),
+        MSG_TYPE_COVER_CHAFF => Ok(MessageBody::CoverChaff),
+        _ => Err(ProtoError::InvalidBodyType),
+    };
+    body_buf.zeroize();
+    res
+}
+
+/// Builds a cryptographically indistinguishable 248-byte CSPRNG cover chaff frame (`hop_budget = 0`).
+pub fn build_cover_chaff_frame(rng: &mut EntropyPool) -> Result<[u8; FRAME_LEN], ProtoError> {
+    let mut frame = [0u8; FRAME_LEN];
+    rng.fill_bytes_checked(&mut frame[..OFF_CRC16])?;
+    frame[OFF_HOP_BUDGET] = 0;
+    frame[OFF_PROTO_VER] = PROTO_VER;
+    let crc = crc16_ccitt_false(&frame[..OFF_CRC16]);
+    frame[OFF_CRC16..].copy_from_slice(&crc.to_be_bytes());
+    Ok(frame)
+}
+
+fn make_nonce(domain: &[u8; 4], n: u32) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[0..4].copy_from_slice(domain);
+    nonce[4..12].copy_from_slice(&(n as u64).to_be_bytes());
+    nonce
+}
+
+==> crates/aegis-proto/src/lib.rs <==
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Clean-room zero-metadata wire frame codec, blind managed-flood relay engine,
+//! and 50-channel US 902-928 MHz FHSS scheduler for AEGIS-LoRa.
+
+pub mod fhss;
+pub mod frame;
+pub mod relay;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtoError {
+    InvalidLength,
+    InvalidVersion,
+    InvalidCrc,
+    InvalidHops,
+    InvalidBodyType,
+    TextTooLong,
+    AeadFailed,
+    Crypto(aegis_crypto::CryptoError),
+}
+
+impl From<aegis_crypto::CryptoError> for ProtoError {
+    fn from(e: aegis_crypto::CryptoError) -> Self {
+        Self::Crypto(e)
+    }
+}
+
+==> crates/aegis-proto/src/relay.rs <==
+use aegis_crypto::{csprng::EntropyPool, kdf::ct_eq};
+use heapless::Vec;
+
+use crate::frame::{
+    decrement_hop_and_recompute_crc, FRAME_LEN, OFF_CRC16, OFF_DEDUP_ID, OFF_HOP_BUDGET,
+    OFF_PROTO_VER,
+};
+
+pub const RELAY_CACHE_CAP: usize = 64;
+pub const RELAY_PENDING_CAP: usize = 4;
+pub const RELAY_CACHE_TTL_MS: u64 = 8_000;
+pub const RELAY_JITTER_MIN_MS: u64 = 100;
+pub const RELAY_JITTER_MAX_MS: u64 = 300;
+
+/// Computes the 32-byte relay deduplication digest over all immutable frame bytes
+/// (excluding mutable `hop_budget` at offset 12 and outer `crc16` at 246..248).
+pub fn relay_digest(frame: &[u8; FRAME_LEN]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&frame[..OFF_HOP_BUDGET]);
+    hasher.update(&frame[OFF_PROTO_VER..OFF_CRC16]);
+    *hasher.finalize().as_bytes()
+}
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    occupied: bool,
+    local_originated: bool,
+    digest: [u8; 32],
+    first_seen_ms: u64,
+    lowest_hop_seen: u8,
+}
+
+impl Default for CacheEntry {
+    fn default() -> Self {
+        Self {
+            occupied: false,
+            local_originated: false,
+            digest: [0u8; 32],
+            first_seen_ms: 0,
+            lowest_hop_seen: 0xff,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PendingForward {
+    pub digest: [u8; 32],
+    pub frame: [u8; FRAME_LEN],
+    pub forward_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayObservation {
+    LocalEchoIgnored,
+    DuplicateSameOrHigherHop,
+    DuplicateLowerHopCanceledPending,
+    NoHopsRemaining,
+    ScheduledForward { forward_at_ms: u64 },
+}
+
+/// Zero-trust, fixed-capacity managed-flooding relay engine.
+pub struct RelayEngine {
+    cache: [CacheEntry; RELAY_CACHE_CAP],
+    pending: Vec<PendingForward, RELAY_PENDING_CAP>,
+}
+
+impl Default for RelayEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelayEngine {
+    pub fn new() -> Self {
+        Self {
+            cache: [CacheEntry::default(); RELAY_CACHE_CAP],
+            pending: Vec::new(),
+        }
+    }
+
+    /// Marks an outbound locally generated frame so its echo is never relayed.
+    pub fn record_local_tx(&mut self, frame: &[u8; FRAME_LEN], now_ms: u64) {
+        let digest = relay_digest(frame);
+        self.insert_or_update(digest, now_ms, 0, true);
+    }
+
+    /// Processes a structurally validated frame arriving over RF for potential blind relaying.
+    pub fn observe_for_relay(
+        &mut self,
+        frame: &[u8; FRAME_LEN],
+        now_ms: u64,
+        rng: &mut EntropyPool,
+    ) -> RelayObservation {
+        self.expire_cache(now_ms);
+        let digest = relay_digest(frame);
+        let hop = frame[OFF_HOP_BUDGET];
+
+        if let Some(slot) = self.find_entry(&digest) {
+            if self.cache[slot].local_originated {
+                return RelayObservation::LocalEchoIgnored;
+            }
+            let prev_hop = self.cache[slot].lowest_hop_seen;
+            if hop < prev_hop {
+                self.cache[slot].lowest_hop_seen = hop;
+                let before = self.pending.len();
+                self.pending.retain(|p| !ct_eq(&p.digest, &digest));
+                if self.pending.len() < before {
+                    return RelayObservation::DuplicateLowerHopCanceledPending;
+                }
+            }
+            return RelayObservation::DuplicateSameOrHigherHop;
+        }
+
+        self.insert_or_update(digest, now_ms, hop, false);
+
+        if hop == 0 {
+            return RelayObservation::NoHopsRemaining;
+        }
+
+        let mut fwd = *frame;
+        if decrement_hop_and_recompute_crc(&mut fwd).is_err() {
+            return RelayObservation::NoHopsRemaining;
+        }
+
+        let span = (RELAY_JITTER_MAX_MS - RELAY_JITTER_MIN_MS + 1) as u32;
+        let mut b = [0u8; 4];
+        let rand_offset = if rng.fill_bytes_checked(&mut b).is_ok() {
+            (u32::from_be_bytes(b) % span) as u64
+        } else {
+            50
+        };
+        let forward_at_ms = now_ms + RELAY_JITTER_MIN_MS + rand_offset;
+
+        if self
+            .pending
+            .push(PendingForward {
+                digest,
+                frame: fwd,
+                forward_at_ms,
+            })
+            .is_ok()
+        {
+            RelayObservation::ScheduledForward { forward_at_ms }
+        } else {
+            RelayObservation::DuplicateSameOrHigherHop
+        }
+    }
+
+    /// Cancels any pending forward matching a frame that was just authenticated locally as an endpoint.
+    pub fn cancel_if_addressed_to_us(&mut self, frame: &[u8; FRAME_LEN]) {
+        let digest = relay_digest(frame);
+        self.pending.retain(|p| !ct_eq(&p.digest, &digest));
+    }
+
+    pub fn next_forward_deadline_ms(&self) -> Option<u64> {
+        self.pending.iter().map(|p| p.forward_at_ms).min()
+    }
+
+    pub fn pop_due_forward(&mut self, now_ms: u64) -> Option<[u8; FRAME_LEN]> {
+        let idx = self
+            .pending
+            .iter()
+            .position(|p| now_ms >= p.forward_at_ms)?;
+        let item = self.pending.remove(idx);
+        Some(item.frame)
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    fn expire_cache(&mut self, now_ms: u64) {
+        for entry in &mut self.cache {
+            if entry.occupied && now_ms.saturating_sub(entry.first_seen_ms) >= RELAY_CACHE_TTL_MS {
+                entry.occupied = false;
+            }
+        }
+    }
+
+    fn find_entry(&self, digest: &[u8; 32]) -> Option<usize> {
+        self.cache
+            .iter()
+            .position(|e| e.occupied && ct_eq(&e.digest, digest))
+    }
+
+    fn insert_or_update(&mut self, digest: [u8; 32], now_ms: u64, hop: u8, local: bool) {
+        if let Some(idx) = self.find_entry(&digest) {
+            if local {
+                self.cache[idx].local_originated = true;
+            }
+            if hop < self.cache[idx].lowest_hop_seen {
+                self.cache[idx].lowest_hop_seen = hop;
+            }
+            return;
+        }
+        let target = if let Some(empty) = self.cache.iter().position(|e| !e.occupied) {
+            empty
+        } else {
+            // Oldest first_seen_ms eviction.
+            let mut oldest_idx = 0;
+            let mut oldest_ts = u64::MAX;
+            for (i, e) in self.cache.iter().enumerate() {
+                if e.first_seen_ms < oldest_ts {
+                    oldest_ts = e.first_seen_ms;
+                    oldest_idx = i;
+                }
+            }
+            oldest_idx
+        };
+        self.cache[target] = CacheEntry {
+            occupied: true,
+            local_originated: local,
+            digest,
+            first_seen_ms: now_ms,
+            lowest_hop_seen: hop,
+        };
+    }
+
+    pub fn dedup_id_of(frame: &[u8; FRAME_LEN]) -> [u8; 4] {
+        [
+            frame[OFF_DEDUP_ID],
+            frame[OFF_DEDUP_ID + 1],
+            frame[OFF_DEDUP_ID + 2],
+            frame[OFF_DEDUP_ID + 3],
+        ]
+    }
+}
+
+==> crates/aegis-node/src/engine.rs <==
+use aegis_crypto::{
+    csprng::EntropyPool,
+    kdf::{blake3_hash_chunks, ct_eq},
+    pairing::{
+        pubkey_fingerprint_hex, InitiatorPairing, PairingConfirm, PairingOffer, PairingOutcome,
+        PairingResponse, ResponderPairing, MAX_AEGIS_TEXT_LEN,
+    },
+    ratchet::RatchetState,
+    SigningKey,
+};
+use aegis_proto::{
+    fhss::{channel_for_slot, slot_for_unix_ms, FIXED_FREQ_HZ},
+    frame::{
+        build_cover_chaff_frame, open_body, open_header, seal_frame, validate_outer_frame,
+        MessageBody, ModemPreset, FRAME_LEN, MAX_TEXT_LEN, OFF_DEDUP_ID, OFF_ENC_HDR, OFF_CRC16,
+        OFF_ROUTING_TAG,
+    },
+    relay::RelayEngine,
+};
+use aegis_vault::{
+    vault::{
+        BufferedVaultStorage, ContactRecord, FlashOp, UnlockOutcome, VaultManager, VaultStatus,
+        MAX_CONTACTS,
+    },
+    VaultError,
+};
+use heapless::{String, Vec};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::NodeError;
+
+pub const PAIRING_TTL_MS: u64 = 600_000;
+pub const MAX_TX_ATTEMPTS: u8 = 3;
+pub const ACK_TIMEOUT_MS: u64 = 12_000;
+pub const DUP_DIGEST_RING: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RfMode {
+    Fixed,
+    Fhss,
+}
+
+impl RfMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Fhss => "fhss",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockReason {
+    Manual,
+    Idle,
+    Panic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxOutcome {
+    Acknowledged,
+    Unconfirmed,
+    ContactBlocked,
+    ChannelBusy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeEvent {
+    Received {
+        contact_id: u8,
+        n: u32,
+        epoch: u32,
+        text: Vec<u8, MAX_TEXT_LEN>,
+    },
+    TxResult {
+        contact_id: u8,
+        status: TxOutcome,
+    },
+    VaultLocked {
+        reason: LockReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NodeCounters {
+    pub tx_attempts: u32,
+    pub tx_ok: u32,
+    pub rx_ok: u32,
+    pub rx_crc_bad: u32,
+    pub auth_fail: u32,
+    pub replay_drop: u32,
+    pub forwards: u32,
+    pub chaff_tx: u32,
+}
+
+#[derive(Clone)]
+pub struct TxPacket {
+    pub frame: [u8; FRAME_LEN],
+    pub is_ack_or_chaff: bool,
+    pub contact_id: Option<u8>,
+    pub tx_power_dbm: i8,
+    pub preset: ModemPreset,
+    pub freq_hz: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContactSummary {
+    pub contact_id: u8,
+    pub pubkey_fp: String<16>,
+    pub blocked: bool,
+    pub ns: u32,
+    pub nr: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeStatus {
+    pub vault_status: VaultStatus,
+    pub label: Option<String<16>>,
+    pub radio_available: bool,
+    pub rf_enabled: bool,
+    pub armed_next_boot: bool,
+    pub relay_while_locked: bool,
+    pub tx_power_dbm: i8,
+    pub preset: ModemPreset,
+    pub rf_mode: RfMode,
+    pub cover_traffic: bool,
+    pub cover_mean_secs: u16,
+    pub has_mesh_rf_key: bool,
+    pub time_valid: bool,
+    pub unix_seconds: u64,
+    pub contacts_count: usize,
+    pub counters: NodeCounters,
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+struct DupRing {
+    digests: [[u8; 32]; DUP_DIGEST_RING],
+    ns: [u32; DUP_DIGEST_RING],
+    valid: [bool; DUP_DIGEST_RING],
+    cursor: u8,
+}
+
+impl Default for DupRing {
+    fn default() -> Self {
+        Self {
+            digests: [[0u8; 32]; DUP_DIGEST_RING],
+            ns: [0u32; DUP_DIGEST_RING],
+            valid: [false; DUP_DIGEST_RING],
+            cursor: 0,
+        }
+    }
+}
+
+impl DupRing {
+    fn find_n(&self, digest: &[u8; 32]) -> Option<u32> {
+        for i in 0..DUP_DIGEST_RING {
+            if self.valid[i] && ct_eq(&self.digests[i], digest) {
+                return Some(self.ns[i]);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, digest: [u8; 32], n: u32) {
+        let idx = (self.cursor as usize) % DUP_DIGEST_RING;
+        self.digests[idx] = digest;
+        self.ns[idx] = n;
+        self.valid[idx] = true;
+        self.cursor = ((idx + 1) % DUP_DIGEST_RING) as u8;
+    }
+
+    fn clear(&mut self) {
+        self.zeroize();
+    }
+}
+
+struct PendingSend {
+    contact_id: u8,
+    acked_tag: [u8; 8],
+    acked_dedup: [u8; 4],
+    acked_n: u32,
+    frame: [u8; FRAME_LEN],
+    attempts_sent: u8,
+    next_retry_ms: u64,
+}
+
+enum PairingPhase {
+    Initiator(InitiatorPairing),
+    Responder(ResponderPairing),
+}
+
+struct ActivePairing {
+    started_at_ms: u64,
+    phase: PairingPhase,
+}
+
+pub struct NodeEngine {
+    pub storage: BufferedVaultStorage,
+    vault: VaultManager,
+    radio_available: bool,
+    rf_enabled: bool,
+    tx_power_dbm: i8,
+    preset: ModemPreset,
+    rf_mode: RfMode,
+    active_mesh_rf_key: Option<[u8; 32]>,
+    cover_traffic: bool,
+    cover_mean_secs: u16,
+    next_cover_tx_ms: u64,
+
+    time_valid: bool,
+    unix_base_ms: u64,
+    mono_base_ms: u64,
+    last_activity_ms: u64,
+
+    relay: RelayEngine,
+    pairing: Option<ActivePairing>,
+    pending_sends: [Option<PendingSend>; MAX_CONTACTS],
+    dup_rings: [DupRing; MAX_CONTACTS],
+    tx_queue: Vec<TxPacket, 12>,
+    events: Vec<NodeEvent, 16>,
+    pub counters: NodeCounters,
+}
+
+impl NodeEngine {
+    /// Constructs a new `NodeEngine` from pre-loaded flash storage.
+    /// Cold-boot defaults: vault locked, TX power = +2 dBm, RF off unless `armed_next_boot`
+    /// was atomically cleared by the caller prior to enabling.
+    pub fn new(
+        chip_uid: [u8; 8],
+        storage: BufferedVaultStorage,
+        radio_available: bool,
+        armed_rf_at_boot: bool,
+        now_ms: u64,
+    ) -> Self {
+        let mut storage = storage;
+        let vault = VaultManager::load_from_storage(chip_uid, &mut storage);
+        Self {
+            storage,
+            vault,
+            radio_available,
+            rf_enabled: radio_available && armed_rf_at_boot,
+            tx_power_dbm: 2,
+            preset: ModemPreset::Fast,
+            rf_mode: RfMode::Fixed,
+            active_mesh_rf_key: None,
+            cover_traffic: false,
+            cover_mean_secs: 45,
+            next_cover_tx_ms: 0,
+            time_valid: false,
+            unix_base_ms: 0,
+            mono_base_ms: 0,
+            last_activity_ms: now_ms,
+            relay: RelayEngine::new(),
+            pairing: None,
+            pending_sends: core::array::from_fn(|_| None),
+            dup_rings: core::array::from_fn(|_| DupRing::default()),
+            tx_queue: Vec::new(),
+            events: Vec::new(),
+            counters: NodeCounters::default(),
+        }
+    }
+
+    pub fn touch(&mut self, now_ms: u64) {
+        self.last_activity_ms = now_ms;
+    }
+
+    pub fn take_pending_flash_ops(&mut self) -> Vec<FlashOp, 24> {
+        self.storage.take_pending()
+    }
+
+    pub fn pop_pending_flash_op(&mut self) -> Option<FlashOp> {
+        self.storage.pop_pending()
+    }
+
+    pub fn pop_tx_packet(&mut self) -> Option<TxPacket> {
+        if self.tx_queue.is_empty() {
+            return None;
+        }
+        // Prioritize locally generated ACKs / chaff ahead of queued forwards/data.
+        if let Some(idx) = self.tx_queue.iter().position(|p| p.is_ack_or_chaff) {
+            return Some(self.tx_queue.remove(idx));
+        }
+        Some(self.tx_queue.remove(0))
+    }
+
+    pub fn pop_event(&mut self) -> Option<NodeEvent> {
+        if self.events.is_empty() {
+            None
+        } else {
+            Some(self.events.remove(0))
+        }
+    }
+
+    pub fn current_unix_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.time_valid {
+            return None;
+        }
+        Some(self.unix_base_ms.saturating_add(now_ms.saturating_sub(self.mono_base_ms)))
+    }
+
+    pub fn current_freq_hz(&self, now_ms: u64) -> u32 {
+        if self.rf_mode == RfMode::Fhss {
+            if let (Some(unix_ms), Some(ref key)) =
+                (self.current_unix_ms(now_ms), self.active_mesh_rf_key)
+            {
+                let slot = slot_for_unix_ms(unix_ms);
+                return channel_for_slot(key, slot).1;
+            }
+        }
+        FIXED_FREQ_HZ
+    }
+
+    pub fn status(&self, now_ms: u64) -> NodeStatus {
+        let meta = self.vault.meta();
+        let unlocked = self.vault.unlocked();
+        let contacts_count = unlocked
+            .map(|u| u.contacts.iter().filter(|c| c.is_some()).count())
+            .unwrap_or(0);
+        NodeStatus {
+            vault_status: self.vault.status(),
+            label: unlocked.map(|u| u.core.label.clone()),
+            radio_available: self.radio_available,
+            rf_enabled: self.rf_enabled,
+            armed_next_boot: meta.map(|m| m.armed_next_boot).unwrap_or(false),
+            relay_while_locked: meta.map(|m| m.relay_while_locked).unwrap_or(false),
+            tx_power_dbm: self.tx_power_dbm,
+            preset: self.preset,
+            rf_mode: self.rf_mode,
+            cover_traffic: self.cover_traffic,
+            cover_mean_secs: self.cover_mean_secs,
+            has_mesh_rf_key: self.active_mesh_rf_key.is_some()
+                || unlocked
+                    .and_then(|u| u.core.mesh_rf_key.as_ref())
+                    .is_some(),
+            time_valid: self.time_valid,
+            unix_seconds: self.current_unix_ms(now_ms).unwrap_or(0) / 1000,
+            contacts_count,
+            counters: self.counters,
+        }
+    }
+
+    pub fn provision(
+        &mut self,
+        label: &str,
+        pin: &[u8],
+        duress_pin: Option<&[u8]>,
+        relay_while_locked: bool,
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        self.vault
+            .provision(
+                label,
+                pin,
+                duress_pin,
+                relay_while_locked,
+                &mut self.storage,
+                rng,
+            )
+            .map_err(map_vault_err)?;
+        self.apply_vault_rf_preferences();
+        Ok(())
+    }
+
+    pub fn unlock(
+        &mut self,
+        pin: &[u8],
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<UnlockOutcome, NodeError> {
+        self.touch(now_ms);
+        let res = self
+            .vault
+            .unlock(pin, &mut self.storage, rng)
+            .map_err(map_vault_err)?;
+        self.apply_vault_rf_preferences();
+        Ok(res)
+    }
+
+    pub fn lock(&mut self, reason: LockReason) {
+        let keep_relay_fhss = self.rf_enabled
+            && self
+                .vault
+                .meta()
+                .map(|m| m.relay_while_locked)
+                .unwrap_or(false);
+        if !keep_relay_fhss {
+            if let Some(ref mut k) = self.active_mesh_rf_key {
+                k.zeroize();
+            }
+            self.active_mesh_rf_key = None;
+        }
+        self.vault.lock();
+        self.pairing = None;
+        for ps in &mut self.pending_sends {
+            *ps = None;
+        }
+        for dr in &mut self.dup_rings {
+            dr.clear();
+        }
+        let _ = self.events.push(NodeEvent::VaultLocked { reason });
+    }
+
+    pub fn panic_wipe(&mut self) -> Result<(), NodeError> {
+        self.rf_enabled = false;
+        self.tx_power_dbm = 2;
+        self.rf_mode = RfMode::Fixed;
+        if let Some(ref mut k) = self.active_mesh_rf_key {
+            k.zeroize();
+        }
+        self.active_mesh_rf_key = None;
+        self.cover_traffic = false;
+        self.pairing = None;
+        self.tx_queue.clear();
+        self.relay.clear_pending();
+        for ps in &mut self.pending_sends {
+            *ps = None;
+        }
+        for dr in &mut self.dup_rings {
+            dr.clear();
+        }
+        self.vault
+            .panic_wipe(&mut self.storage)
+            .map_err(map_vault_err)?;
+        let _ = self.events.push(NodeEvent::VaultLocked {
+            reason: LockReason::Panic,
+        });
+        Ok(())
+    }
+
+    pub fn set_time(&mut self, unix_seconds: u64, now_ms: u64) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        if unix_seconds < 1_700_000_000 {
+            return Err(NodeError::BadRequest);
+        }
+        let new_ms = unix_seconds.saturating_mul(1000);
+        if let Some(cur_ms) = self.current_unix_ms(now_ms) {
+            if new_ms + 300_000 < cur_ms {
+                return Err(NodeError::TimeRollback);
+            }
+        }
+        self.unix_base_ms = new_ms;
+        self.mono_base_ms = now_ms;
+        self.time_valid = true;
+        Ok(())
+    }
+
+    pub fn rf_enable(&mut self, enabled: bool, now_ms: u64) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        if !self.radio_available {
+            return Err(NodeError::RadioUnavailable);
+        }
+        if enabled && self.rf_mode == RfMode::Fhss && !self.time_valid {
+            return Err(NodeError::TimeUnset);
+        }
+        self.rf_enabled = enabled;
+        if !enabled {
+            if !self.vault.is_unlocked() {
+                if let Some(ref mut k) = self.active_mesh_rf_key {
+                    k.zeroize();
+                }
+                self.active_mesh_rf_key = None;
+            }
+            self.tx_queue.clear();
+            self.relay.clear_pending();
+            for ps in &mut self.pending_sends {
+                *ps = None;
+            }
+            if let Some(mut meta) = self.vault.meta().copied() {
+                if meta.armed_next_boot {
+                    meta.armed_next_boot = false;
+                    self.vault
+                        .update_meta(meta, &mut self.storage)
+                        .map_err(map_vault_err)?;
+                }
+            }
+        } else if self.cover_traffic {
+            self.next_cover_tx_ms = now_ms + (self.cover_mean_secs as u64) * 1000;
+        }
+        Ok(())
+    }
+
+    pub fn rf_arm_next_boot(&mut self, armed: bool, now_ms: u64) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        if !self.radio_available {
+            return Err(NodeError::RadioUnavailable);
+        }
+        let mut meta = self
+            .vault
+            .meta()
+            .copied()
+            .ok_or(NodeError::NotProvisioned)?;
+        meta.armed_next_boot = armed;
+        self.vault
+            .update_meta(meta, &mut self.storage)
+            .map_err(map_vault_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rf_config_set(
+        &mut self,
+        tx_power_dbm: Option<i8>,
+        preset: Option<ModemPreset>,
+        rf_mode: Option<RfMode>,
+        cover_traffic: Option<bool>,
+        cover_mean_secs: Option<u16>,
+        relay_while_locked: Option<bool>,
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        if let Some(p) = tx_power_dbm {
+            if !(2..=20).contains(&p) {
+                return Err(NodeError::BadRequest);
+            }
+            self.tx_power_dbm = p;
+        }
+        if let Some(pr) = preset {
+            self.preset = pr;
+        }
+        if let Some(mode) = rf_mode {
+            if mode == RfMode::Fhss {
+                let u = self.vault.unlocked().ok_or(NodeError::Locked)?;
+                if u.core.mesh_rf_key.is_none() {
+                    return Err(NodeError::MissingMeshRfKey);
+                }
+                if !self.time_valid {
+                    return Err(NodeError::TimeUnset);
+                }
+            }
+            self.rf_mode = mode;
+        }
+        if let Some(cov) = cover_traffic {
+            self.cover_traffic = cov;
+            if cov {
+                self.next_cover_tx_ms = now_ms + (self.cover_mean_secs as u64) * 1000;
+            }
+        }
+        if let Some(ms) = cover_mean_secs {
+            if !(15..=120).contains(&ms) {
+                return Err(NodeError::BadRequest);
+            }
+            self.cover_mean_secs = ms;
+        }
+        if let Some(rwl) = relay_while_locked {
+            if let Some(mut meta) = self.vault.meta().copied() {
+                meta.relay_while_locked = rwl;
+                self.vault
+                    .update_meta(meta, &mut self.storage)
+                    .map_err(map_vault_err)?;
+            }
+        }
+        if let Some(u) = self.vault.unlocked_mut() {
+            u.core.rf_defaults.preset = self.preset;
+            u.core.rf_defaults.fhss_enabled = self.rf_mode == RfMode::Fhss;
+            u.core.rf_defaults.cover_traffic = self.cover_traffic;
+            u.core.rf_defaults.cover_mean_secs = self.cover_mean_secs;
+            self.vault
+                .save_core(&mut self.storage, rng)
+                .map_err(map_vault_err)?;
+        }
+        Ok(())
+    }
+
+    pub fn mesh_rf_key_set(
+        &mut self,
+        key: [u8; 32],
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        if self.rf_enabled {
+            return Err(NodeError::RadioMustBeOff);
+        }
+        let u = self.vault.unlocked_mut().ok_or(NodeError::Locked)?;
+        u.core.mesh_rf_key = Some(key);
+        self.active_mesh_rf_key = Some(key);
+        self.vault
+            .save_core(&mut self.storage, rng)
+            .map_err(map_vault_err)
+    }
+
+    pub fn contacts(&self) -> Result<Vec<ContactSummary, MAX_CONTACTS>, NodeError> {
+        let u = self.vault.unlocked().ok_or(NodeError::Locked)?;
+        let mut out = Vec::new();
+        for c in u.contacts.iter().flatten() {
+            let _ = out.push(ContactSummary {
+                contact_id: c.contact_id,
+                pubkey_fp: pubkey_fingerprint_hex(&c.peer_ed25519_pub),
+                blocked: c.blocked,
+                ns: c.ratchet.ns(),
+                nr: c.ratchet.nr(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn pair_offer(
+        &mut self,
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<String<MAX_AEGIS_TEXT_LEN>, NodeError> {
+        self.touch(now_ms);
+        if self.rf_enabled {
+            return Err(NodeError::RadioMustBeOff);
+        }
+        let u = self.vault.unlocked().ok_or(NodeError::Locked)?;
+        if let Some(ref ap) = self.pairing {
+            if now_ms.saturating_sub(ap.started_at_ms) < PAIRING_TTL_MS {
+                if let PairingPhase::Initiator(ref init) = ap.phase {
+                    return init
+                        .offer()
+                        .and_then(|o| o.to_aegis_string())
+                        .map_err(|_| NodeError::InvalidPairingRecord);
+                }
+            }
+        }
+        let sk = SigningKey::from_bytes(&u.core.ed25519_secret);
+        let (init, offer) = InitiatorPairing::start(&sk, rng).map_err(|_| NodeError::RngFault)?;
+        let text = offer
+            .to_aegis_string()
+            .map_err(|_| NodeError::InvalidPairingRecord)?;
+        self.pairing = Some(ActivePairing {
+            started_at_ms: now_ms,
+            phase: PairingPhase::Initiator(init),
+        });
+        Ok(text)
+    }
+
+    pub fn pair_respond(
+        &mut self,
+        offer_str: &str,
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<
+        (
+            String<MAX_AEGIS_TEXT_LEN>,
+            String<MAX_AEGIS_TEXT_LEN>,
+            [&'static str; 6],
+            String<16>,
+        ),
+        NodeError,
+    > {
+        self.touch(now_ms);
+        if self.rf_enabled {
+            return Err(NodeError::RadioMustBeOff);
+        }
+        let u = self.vault.unlocked().ok_or(NodeError::Locked)?;
+        let offer =
+            PairingOffer::from_aegis_string(offer_str).map_err(|_| NodeError::InvalidPairingRecord)?;
+        let sk = SigningKey::from_bytes(&u.core.ed25519_secret);
+        let (resp_state, resp_msg, confirm_msg, sas, fp) =
+            ResponderPairing::respond(&sk, &offer, rng)
+                .map_err(|_| NodeError::InvalidPairingRecord)?;
+        let resp_str = resp_msg
+            .to_aegis_string()
+            .map_err(|_| NodeError::InvalidPairingRecord)?;
+        let conf_str = confirm_msg
+            .to_aegis_string()
+            .map_err(|_| NodeError::InvalidPairingRecord)?;
+        self.pairing = Some(ActivePairing {
+            started_at_ms: now_ms,
+            phase: PairingPhase::Responder(resp_state),
+        });
+        Ok((resp_str, conf_str, sas, fp))
+    }
+
+    pub fn pair_import_response(
+        &mut self,
+        resp_str: &str,
+        now_ms: u64,
+    ) -> Result<(String<MAX_AEGIS_TEXT_LEN>, [&'static str; 6], String<16>), NodeError> {
+        self.touch(now_ms);
+        if self.rf_enabled {
+            return Err(NodeError::RadioMustBeOff);
+        }
+        let resp = PairingResponse::from_aegis_string(resp_str)
+            .map_err(|_| NodeError::InvalidPairingRecord)?;
+        let ap = self.pairing.as_mut().ok_or(NodeError::NoActivePairing)?;
+        if now_ms.saturating_sub(ap.started_at_ms) >= PAIRING_TTL_MS {
+            self.pairing = None;
+            return Err(NodeError::PairingExpired);
+        }
+        let init = match &mut ap.phase {
+            PairingPhase::Initiator(i) => i,
+            PairingPhase::Responder(_) => return Err(NodeError::BadRequest),
+        };
+        let (confirm, sas, fp) = init
+            .process_response(&resp)
+            .map_err(|_| NodeError::InvalidPairingRecord)?;
+        let conf_str = confirm
+            .to_aegis_string()
+            .map_err(|_| NodeError::InvalidPairingRecord)?;
+        Ok((conf_str, sas, fp))
+    }
+
+    pub fn pair_confirm(
+        &mut self,
+        confirm_str: &str,
+        replace: bool,
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<(u8, String<16>, [&'static str; 6]), NodeError> {
+        self.touch(now_ms);
+        if self.rf_enabled {
+            return Err(NodeError::RadioMustBeOff);
+        }
+        if self.vault.unlocked().is_none() {
+            return Err(NodeError::Locked);
+        }
+        let peer_confirm = PairingConfirm::from_aegis_string(confirm_str)
+            .map_err(|_| NodeError::InvalidPairingRecord)?;
+        let ap = self.pairing.as_mut().ok_or(NodeError::NoActivePairing)?;
+        if now_ms.saturating_sub(ap.started_at_ms) >= PAIRING_TTL_MS {
+            self.pairing = None;
+            return Err(NodeError::PairingExpired);
+        }
+        let outcome: PairingOutcome = match &mut ap.phase {
+            PairingPhase::Initiator(i) => i
+                .finish(&peer_confirm)
+                .map_err(|_| NodeError::InvalidPairingRecord)?,
+            PairingPhase::Responder(r) => r
+                .finish(&peer_confirm)
+                .map_err(|_| NodeError::InvalidPairingRecord)?,
+        };
+        let fp = outcome.fingerprint_hex();
+        let sas = outcome.sas_words;
+
+        let u = self.vault.unlocked_mut().ok_or(NodeError::Locked)?;
+        let existing_idx = u
+            .contacts
+            .iter()
+            .position(|c| c.as_ref().is_some_and(|rec| ct_eq(&rec.peer_ed25519_pub, &outcome.peer_ed25519_pub)));
+        let slot = match existing_idx {
+            Some(idx) => {
+                if !replace {
+                    return Err(NodeError::DuplicateContact);
+                }
+                idx
+            }
+            None => u
+                .contacts
+                .iter()
+                .position(|c| c.is_none())
+                .ok_or(NodeError::NoFreeContactSlot)?,
+        };
+
+        let ratchet = RatchetState::from_pairing(&outcome).map_err(|_| NodeError::BadRequest)?;
+        let contact_id = (slot + 1) as u8;
+        u.contacts[slot] = Some(ContactRecord {
+            contact_id,
+            peer_ed25519_pub: outcome.peer_ed25519_pub,
+            blocked: false,
+            ratchet,
+        });
+        self.dup_rings[slot].clear();
+        self.pending_sends[slot] = None;
+        self.vault
+            .save_contact(slot, &mut self.storage, rng)
+            .map_err(map_vault_err)?;
+        self.pairing = None;
+        Ok((contact_id, fp, sas))
+    }
+
+    pub fn pair_abort(&mut self) {
+        self.pairing = None;
+    }
+
+    pub fn block_contact(
+        &mut self,
+        contact_id: u8,
+        blocked: bool,
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        let slot = contact_slot(contact_id)?;
+        let u = self.vault.unlocked_mut().ok_or(NodeError::Locked)?;
+        let rec = u.contacts[slot].as_mut().ok_or(NodeError::ContactNotFound)?;
+        rec.blocked = blocked;
+        self.vault
+            .save_contact(slot, &mut self.storage, rng)
+            .map_err(map_vault_err)?;
+
+        if blocked {
+            if self.pending_sends[slot].take().is_some() {
+                let _ = self.events.push(NodeEvent::TxResult {
+                    contact_id,
+                    status: TxOutcome::ContactBlocked,
+                });
+            }
+            self.tx_queue.retain(|pkt| pkt.contact_id != Some(contact_id));
+        }
+        Ok(())
+    }
+
+    pub fn delete_contact(&mut self, contact_id: u8, now_ms: u64) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        let slot = contact_slot(contact_id)?;
+        self.pending_sends[slot] = None;
+        self.dup_rings[slot].clear();
+        self.tx_queue.retain(|pkt| pkt.contact_id != Some(contact_id));
+        self.vault
+            .delete_contact(slot, &mut self.storage)
+            .map_err(map_vault_err)
+    }
+
+    pub fn send_text(
+        &mut self,
+        contact_id: u8,
+        text: &[u8],
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<(), NodeError> {
+        self.touch(now_ms);
+        if !self.radio_available {
+            return Err(NodeError::RadioUnavailable);
+        }
+        if !self.rf_enabled {
+            return Err(NodeError::RadioOff);
+        }
+        let unix_ms = self.current_unix_ms(now_ms).ok_or(NodeError::TimeUnset)?;
+        if text.is_empty() || text.len() > MAX_TEXT_LEN || core::str::from_utf8(text).is_err() {
+            return Err(NodeError::BadRequest);
+        }
+        let slot = contact_slot(contact_id)?;
+        if self.pending_sends[slot].is_some() || self.tx_queue.is_full() {
+            return Err(NodeError::Busy);
+        }
+
+        let epoch = (unix_ms / 1000 / 3600) as u32;
+        let freq_hz = self.current_freq_hz(now_ms);
+
+        let u = self.vault.unlocked_mut().ok_or(NodeError::Locked)?;
+        let rec = u.contacts[slot].as_mut().ok_or(NodeError::ContactNotFound)?;
+        if rec.blocked {
+            return Err(NodeError::ContactBlocked);
+        }
+
+        let plan = rec
+            .ratchet
+            .ratchet_encrypt_step(rng)
+            .map_err(|_| NodeError::RngFault)?;
+        let mut dedup_id = [0u8; 4];
+        rng.fill_bytes_checked(&mut dedup_id)
+            .map_err(|_| NodeError::RngFault)?;
+
+        let mut body_vec = Vec::<u8, MAX_TEXT_LEN>::new();
+        body_vec
+            .extend_from_slice(text)
+            .map_err(|_| NodeError::BadRequest)?;
+        let frame = seal_frame(
+            plan.routing_tag,
+            dedup_id,
+            1,
+            &plan.header_key,
+            &plan.mk.0,
+            plan.dh_pub,
+            plan.pn,
+            plan.n,
+            epoch,
+            &MessageBody::TextData(body_vec),
+            rng,
+        )
+        .map_err(|_| NodeError::BadRequest)?;
+
+        // Persist updated ratchet state BEFORE queueing RF transmission.
+        self.vault
+            .save_contact(slot, &mut self.storage, rng)
+            .map_err(map_vault_err)?;
+
+        self.relay.record_local_tx(&frame, now_ms);
+        self.pending_sends[slot] = Some(PendingSend {
+            contact_id,
+            acked_tag: plan.routing_tag,
+            acked_dedup: dedup_id,
+            acked_n: plan.n,
+            frame,
+            attempts_sent: 1,
+            next_retry_ms: now_ms + ACK_TIMEOUT_MS,
+        });
+        let _ = self.tx_queue.push(TxPacket {
+            frame,
+            is_ack_or_chaff: false,
+            contact_id: Some(contact_id),
+            tx_power_dbm: self.tx_power_dbm,
+            preset: self.preset,
+            freq_hz,
+        });
+        self.counters.tx_attempts = self.counters.tx_attempts.saturating_add(1);
+        Ok(())
+    }
+
+    /// Processes a raw RF frame received by the radio driver.
+    pub fn on_rf_frame(&mut self, raw: &[u8], rng: &mut EntropyPool, now_ms: u64) {
+        if !self.rf_enabled {
+            return;
+        }
+        let frame = match validate_outer_frame(raw) {
+            Ok(f) => f,
+            Err(_) => {
+                self.counters.rx_crc_bad = self.counters.rx_crc_bad.saturating_add(1);
+                return;
+            }
+        };
+
+        let meta_relay_locked = self
+            .vault
+            .meta()
+            .map(|m| m.relay_while_locked)
+            .unwrap_or(false);
+
+        if !self.vault.is_unlocked() {
+            if meta_relay_locked {
+                let _ = self.relay.observe_for_relay(frame, now_ms, rng);
+            }
+            return;
+        }
+
+        // 1. Check duplicate ciphertext ring first (handles re-ACK after lost ACK without retaining MK).
+        let ct_digest = blake3_hash_chunks(&[&frame[OFF_ENC_HDR..OFF_CRC16]]);
+        let mut dup_match: Option<(usize, u32)> = None;
+        for slot in 0..MAX_CONTACTS {
+            if let Some(orig_n) = self.dup_rings[slot].find_n(&ct_digest) {
+                dup_match = Some((slot, orig_n));
+                break;
+            }
+        }
+        if let Some((slot, orig_n)) = dup_match {
+            self.relay.cancel_if_addressed_to_us(frame);
+            self.counters.replay_drop = self.counters.replay_drop.saturating_add(1);
+            let is_blocked = self
+                .vault
+                .unlocked()
+                .and_then(|u| u.contacts[slot].as_ref())
+                .map(|c| c.blocked)
+                .unwrap_or(true);
+            if !is_blocked {
+                let mut acked_tag = [0u8; 8];
+                let mut acked_dedup = [0u8; 4];
+                acked_tag.copy_from_slice(&frame[OFF_ROUTING_TAG..OFF_DEDUP_ID]);
+                acked_dedup.copy_from_slice(&frame[OFF_DEDUP_ID..OFF_DEDUP_ID + 4]);
+                let _ = self.queue_auth_ack(slot, acked_tag, acked_dedup, orig_n, rng, now_ms);
+            }
+            return;
+        }
+
+        // 2. O(1)-bounded routing_tag lookahead across paired contacts.
+        let mut routing_tag = [0u8; 8];
+        routing_tag.copy_from_slice(&frame[OFF_ROUTING_TAG..OFF_DEDUP_ID]);
+        let mut dedup_id = [0u8; 4];
+        dedup_id.copy_from_slice(&frame[OFF_DEDUP_ID..OFF_DEDUP_ID + 4]);
+
+        let mut matched_slot: Option<usize> = None;
+        let mut matched_body: Option<MessageBody> = None;
+        let mut matched_n: u32 = 0;
+        let mut matched_epoch: u32 = 0;
+        let mut matched_blocked = false;
+        let mut saw_tag_candidate = false;
+
+        {
+            let u = self.vault.unlocked_mut().unwrap();
+            for slot in 0..MAX_CONTACTS {
+                let Some(rec) = u.contacts[slot].as_mut() else {
+                    continue;
+                };
+                let Ok(Some(plan)) = rec.ratchet.match_routing_tag(&routing_tag) else {
+                    continue;
+                };
+                saw_tag_candidate = true;
+                let expected_n = match plan.tag_match {
+                    aegis_crypto::ratchet::TagMatch::CurrentChain { n }
+                    | aegis_crypto::ratchet::TagMatch::NextHeaderStep { n }
+                    | aegis_crypto::ratchet::TagMatch::Skipped { n, .. } => n,
+                };
+                let Ok((hdr, hdr_tag)) = open_header(frame, &plan.header_key, expected_n) else {
+                    continue;
+                };
+                let Ok(mk) = rec
+                    .ratchet
+                    .derive_incoming_mk(&plan, &hdr.dh_pub, hdr.pn, hdr.n)
+                else {
+                    continue;
+                };
+                let Ok(body) = open_body(frame, &mk.0, hdr.n, &hdr_tag) else {
+                    continue;
+                };
+                if rec
+                    .ratchet
+                    .commit_incoming(&plan, &hdr.dh_pub, hdr.pn, hdr.n)
+                    .is_err()
+                {
+                    continue;
+                }
+                matched_slot = Some(slot);
+                matched_body = Some(body);
+                matched_n = hdr.n;
+                matched_epoch = hdr.epoch;
+                matched_blocked = rec.blocked;
+                break;
+            }
+        }
+
+        let Some(slot) = matched_slot else {
+            if saw_tag_candidate {
+                self.counters.auth_fail = self.counters.auth_fail.saturating_add(1);
+            }
+            // Blind transit relay if not addressed to us.
+            let _ = self.relay.observe_for_relay(frame, now_ms, rng);
+            return;
+        };
+
+        self.relay.cancel_if_addressed_to_us(frame);
+        self.counters.rx_ok = self.counters.rx_ok.saturating_add(1);
+
+        // Save updated ratchet state BEFORE emitting received event or ACK.
+        if self
+            .vault
+            .save_contact(slot, &mut self.storage, rng)
+            .is_err()
+        {
+            return;
+        }
+
+        if matched_blocked {
+            return;
+        }
+
+        let contact_id = (slot + 1) as u8;
+        match matched_body.as_ref().unwrap() {
+            MessageBody::TextData(text) => {
+                self.dup_rings[slot].insert(ct_digest, matched_n);
+                let _ = self.events.push(NodeEvent::Received {
+                    contact_id,
+                    n: matched_n,
+                    epoch: matched_epoch,
+                    text: text.clone(),
+                });
+                let _ = self.queue_auth_ack(slot, routing_tag, dedup_id, matched_n, rng, now_ms);
+            }
+            MessageBody::AuthAck {
+                acked_tag,
+                acked_dedup,
+                acked_n,
+            } => {
+                if let Some(ref ps) = self.pending_sends[slot] {
+                    if ct_eq(&ps.acked_tag, acked_tag)
+                        && ct_eq(&ps.acked_dedup, acked_dedup)
+                        && ps.acked_n == *acked_n
+                    {
+                        self.pending_sends[slot] = None;
+                        let _ = self.events.push(NodeEvent::TxResult {
+                            contact_id,
+                            status: TxOutcome::Acknowledged,
+                        });
+                    }
+                }
+            }
+            MessageBody::RatchetSync | MessageBody::CoverChaff => {}
+        }
+    }
+
+    pub fn tick(&mut self, rng: &mut EntropyPool, now_ms: u64) {
+        // 1. Idle auto-lock.
+        if let Some(u) = self.vault.unlocked() {
+            let lock_ms = (u.core.rf_defaults.idle_lock_secs as u64).saturating_mul(1000);
+            if lock_ms > 0 && now_ms.saturating_sub(self.last_activity_ms) >= lock_ms {
+                self.lock(LockReason::Idle);
+            }
+        }
+
+        // 2. Pairing TTL expiry.
+        if let Some(ref ap) = self.pairing {
+            if now_ms.saturating_sub(ap.started_at_ms) >= PAIRING_TTL_MS {
+                self.pairing = None;
+            }
+        }
+
+        if !self.rf_enabled {
+            return;
+        }
+
+        let freq_hz = self.current_freq_hz(now_ms);
+
+        // 3. Pending blind relay forwards.
+        if let Some(fwd_frame) = self.relay.pop_due_forward(now_ms) {
+            if !self.tx_queue.is_full() {
+                let _ = self.tx_queue.push(TxPacket {
+                    frame: fwd_frame,
+                    is_ack_or_chaff: false,
+                    contact_id: None,
+                    tx_power_dbm: self.tx_power_dbm,
+                    preset: self.preset,
+                    freq_hz,
+                });
+                self.counters.forwards = self.counters.forwards.saturating_add(1);
+                self.counters.tx_attempts = self.counters.tx_attempts.saturating_add(1);
+            }
+        }
+
+        // 4. Send retries / timeouts.
+        for slot in 0..MAX_CONTACTS {
+            let mut timed_out_cid = None;
+            if let Some(ref mut ps) = self.pending_sends[slot] {
+                if now_ms >= ps.next_retry_ms {
+                    if ps.attempts_sent < MAX_TX_ATTEMPTS {
+                        if !self.tx_queue.is_full() {
+                            ps.attempts_sent += 1;
+                            ps.next_retry_ms = now_ms + ACK_TIMEOUT_MS;
+                            self.relay.record_local_tx(&ps.frame, now_ms);
+                            let _ = self.tx_queue.push(TxPacket {
+                                frame: ps.frame,
+                                is_ack_or_chaff: false,
+                                contact_id: Some(ps.contact_id),
+                                tx_power_dbm: self.tx_power_dbm,
+                                preset: self.preset,
+                                freq_hz,
+                            });
+                            self.counters.tx_attempts = self.counters.tx_attempts.saturating_add(1);
+                        }
+                    } else {
+                        timed_out_cid = Some(ps.contact_id);
+                    }
+                }
+            }
+            if let Some(cid) = timed_out_cid {
+                self.pending_sends[slot] = None;
+                let _ = self.events.push(NodeEvent::TxResult {
+                    contact_id: cid,
+                    status: TxOutcome::Unconfirmed,
+                });
+            }
+        }
+
+        // 5. Opt-in Poisson-jittered Cover Traffic chaff.
+        if self.cover_traffic && self.vault.is_unlocked() && now_ms >= self.next_cover_tx_ms {
+            let mut jitter_raw = [0u8; 4];
+            let mean_ms = (self.cover_mean_secs as u64) * 1000;
+            let next_delta = if rng.fill_bytes_checked(&mut jitter_raw).is_ok() {
+                let r = (u32::from_be_bytes(jitter_raw) % 1000) as u64;
+                (mean_ms / 2) + (mean_ms * r) / 1000
+            } else {
+                mean_ms
+            };
+            self.next_cover_tx_ms = now_ms + next_delta.max(5_000);
+
+            if !self.tx_queue.is_full() {
+                if let Ok(chaff) = build_cover_chaff_frame(rng) {
+                    let _ = self.tx_queue.push(TxPacket {
+                        frame: chaff,
+                        is_ack_or_chaff: true,
+                        contact_id: None,
+                        tx_power_dbm: self.tx_power_dbm,
+                        preset: self.preset,
+                        freq_hz,
+                    });
+                    self.counters.chaff_tx = self.counters.chaff_tx.saturating_add(1);
+                    self.counters.tx_attempts = self.counters.tx_attempts.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    pub fn notify_tx_outcome(&mut self, ok: bool, contact_id: Option<u8>, channel_busy: bool) {
+        if ok {
+            self.counters.tx_ok = self.counters.tx_ok.saturating_add(1);
+        } else if channel_busy {
+            if let Some(cid) = contact_id {
+                if let Ok(slot) = contact_slot(cid) {
+                    if self.pending_sends[slot].take().is_some() {
+                        let _ = self.events.push(NodeEvent::TxResult {
+                            contact_id: cid,
+                            status: TxOutcome::ChannelBusy,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn queue_auth_ack(
+        &mut self,
+        slot: usize,
+        acked_tag: [u8; 8],
+        acked_dedup: [u8; 4],
+        acked_n: u32,
+        rng: &mut EntropyPool,
+        now_ms: u64,
+    ) -> Result<(), NodeError> {
+        let epoch = self
+            .current_unix_ms(now_ms)
+            .map(|ms| (ms / 1000 / 3600) as u32)
+            .unwrap_or(0);
+        let freq_hz = self.current_freq_hz(now_ms);
+        let u = self.vault.unlocked_mut().ok_or(NodeError::Locked)?;
+        let rec = u.contacts[slot].as_mut().ok_or(NodeError::ContactNotFound)?;
+        let plan = rec
+            .ratchet
+            .ratchet_encrypt_step(rng)
+            .map_err(|_| NodeError::RngFault)?;
+        let mut dedup_id = [0u8; 4];
+        rng.fill_bytes_checked(&mut dedup_id)
+            .map_err(|_| NodeError::RngFault)?;
+        let frame = seal_frame(
+            plan.routing_tag,
+            dedup_id,
+            1,
+            &plan.header_key,
+            &plan.mk.0,
+            plan.dh_pub,
+            plan.pn,
+            plan.n,
+            epoch,
+            &MessageBody::AuthAck {
+                acked_tag,
+                acked_dedup,
+                acked_n,
+            },
+            rng,
+        )
+        .map_err(|_| NodeError::BadRequest)?;
+        self.vault
+            .save_contact(slot, &mut self.storage, rng)
+            .map_err(map_vault_err)?;
+        self.relay.record_local_tx(&frame, now_ms);
+        let _ = self.tx_queue.push(TxPacket {
+            frame,
+            is_ack_or_chaff: true,
+            contact_id: Some((slot + 1) as u8),
+            tx_power_dbm: self.tx_power_dbm,
+            preset: self.preset,
+            freq_hz,
+        });
+        self.counters.tx_attempts = self.counters.tx_attempts.saturating_add(1);
+        Ok(())
+    }
+
+    fn apply_vault_rf_preferences(&mut self) {
+        if let Some(u) = self.vault.unlocked() {
+            // Cold-boot TX power safety rule: always default to +2 dBm at boot/unlock!
+            self.preset = u.core.rf_defaults.preset;
+            self.cover_traffic = u.core.rf_defaults.cover_traffic;
+            self.cover_mean_secs = u.core.rf_defaults.cover_mean_secs;
+            self.active_mesh_rf_key = u.core.mesh_rf_key;
+            if u.core.rf_defaults.fhss_enabled && u.core.mesh_rf_key.is_some() && self.time_valid {
+                self.rf_mode = RfMode::Fhss;
+            } else {
+                self.rf_mode = RfMode::Fixed;
+            }
+        }
+    }
+}
+
+fn contact_slot(contact_id: u8) -> Result<usize, NodeError> {
+    if contact_id == 0 || contact_id as usize > MAX_CONTACTS {
+        return Err(NodeError::BadRequest);
+    }
+    Ok((contact_id - 1) as usize)
+}
+
+fn map_vault_err(e: VaultError) -> NodeError {
+    match e {
+        VaultError::NotProvisioned => NodeError::NotProvisioned,
+        VaultError::AlreadyProvisioned => NodeError::AlreadyProvisioned,
+        VaultError::Locked => NodeError::Locked,
+        VaultError::UnlockFailed => NodeError::UnlockFailed,
+        VaultError::VaultWiped => NodeError::VaultWiped,
+        VaultError::StorageFault => NodeError::StorageFault,
+        VaultError::InvalidInput => NodeError::BadRequest,
+        VaultError::NoFreeContactSlot => NodeError::NoFreeContactSlot,
+        VaultError::ContactNotFound => NodeError::ContactNotFound,
+        VaultError::Crypto(_) => NodeError::RngFault,
+    }
+}
+
+==> crates/aegis-node/src/lib.rs <==
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Transport-independent AEGIS-LoRa node state machine (`no_std`, zero heap).
+
+pub mod engine;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeError {
+    NotProvisioned,
+    AlreadyProvisioned,
+    Locked,
+    UnlockFailed,
+    VaultWiped,
+    StorageFault,
+    RadioMustBeOff,
+    RadioUnavailable,
+    RadioOff,
+    TimeUnset,
+    TimeRollback,
+    ContactBlocked,
+    ContactNotFound,
+    NoFreeContactSlot,
+    DuplicateContact,
+    Busy,
+    BadRequest,
+    RngFault,
+    PairingExpired,
+    NoActivePairing,
+    InvalidPairingRecord,
+    MissingMeshRfKey,
+}
+
+==> firmware/src/board.rs <==
+use embassy_rp::{
+    bind_interrupts,
+    peripherals::{DMA_CH0, DMA_CH1, DMA_CH2, TRNG, USB},
+};
+
+bind_interrupts!(pub struct Irqs {
+    USBCTRL_IRQ => embassy_rp::usb::InterruptHandler<USB>;
+    TRNG_IRQ => embassy_rp::trng::InterruptHandler<TRNG>;
+    DMA_IRQ_0 =>
+        embassy_rp::dma::InterruptHandler<DMA_CH0>,
+        embassy_rp::dma::InterruptHandler<DMA_CH1>,
+        embassy_rp::dma::InterruptHandler<DMA_CH2>;
+});
+
+pub const FW_VERSION: &str = "0.2.0-aegis";
+pub const BOARD_NAME: &str = "rpi-pico-2w-rp2350";
+
+#[cfg(feature = "radio")]
+pub const IMAGE_NAME: &str = "radio-aegis";
+#[cfg(not(feature = "radio"))]
+pub const IMAGE_NAME: &str = "bench-noradio";
+
+==> firmware/src/glitch.rs <==
+use aegis_crypto::csprng::EntropyPool;
+use embassy_rp::{
+    otp,
+    pac::{self, glitch_detector::vals::Arm},
+    peripherals::TRNG,
+    trng::{self, Trng},
+};
+
+use crate::board::Irqs;
+
+/// Arms the RP2350 hardware Glitch Detector purely via volatile runtime registers.
+/// 100% reversible on power cycle — ZERO OTP fuses are ever written.
+pub fn arm_runtime_glitch_detector() {
+    pac::GLITCH_DETECTOR.arm().write(|w| {
+        w.set_arm(Arm::YES);
+    });
+}
+
+/// Reads the factory-burned 64-bit RP2350 unique chip ID (read-only).
+pub fn read_chip_uid() -> [u8; 8] {
+    otp::get_chipid().unwrap_or(0).to_be_bytes()
+}
+
+/// Configures RP2350 hardware TRNG with sample_count=200 and all health checks enabled,
+/// then seeds an `EntropyPool`. Fails closed if hardware TRNG returns all zeroes.
+pub async fn init_trng_and_pool<'d>(
+    trng_periph: embassy_rp::Peri<'d, TRNG>,
+) -> (Trng<'d, TRNG>, EntropyPool) {
+    let mut cfg = trng::Config::default();
+    cfg.sample_count = 200;
+    cfg.disable_autocorrelation_test = false;
+    cfg.disable_crngt_test = false;
+    cfg.disable_von_neumann_balancer = false;
+
+    let mut trng = Trng::new(trng_periph, Irqs, cfg);
+    let mut seed = [0u8; 32];
+    trng.fill_bytes(&mut seed).await;
+
+    let mut pool = EntropyPool::new_unseeded();
+    let _ = pool.reseed(&seed);
+    (trng, pool)
+}
+
+==> firmware/src/main.rs <==
+#![no_std]
+#![no_main]
+
+mod board;
+mod glitch;
+mod radio;
+mod runtime;
+mod storage;
+mod usb;
+
+use aegis_node::engine::NodeEngine;
+use aegis_vault::vault::BufferedVaultStorage;
+use embassy_executor::Spawner;
+use embassy_time::Instant;
+use panic_probe as _;
+use static_cell::StaticCell;
+
+use crate::runtime::RuntimeState;
+
+static RUNTIME_STATE: StaticCell<RuntimeState> = StaticCell::new();
+
+#[embassy_executor::main]
+async fn main(spawner: Spawner) {
+    // 1. Arm RP2350 runtime Glitch Detector immediately (100% reversible, zero OTP writes).
+    glitch::arm_runtime_glitch_detector();
+
+    let p = embassy_rp::init(Default::default());
+    let chip_uid = glitch::read_chip_uid();
+
+    // 2. Initialize hardware TRNG (sample_count=200) and fail-closed ChaCha20 CSPRNG pool.
+    let (trng, rng) = glitch::init_trng_and_pool(p.TRNG).await;
+
+    // 3. Load encrypted flash vault records & safely consume one-shot armed_next_boot flag.
+    let mut flash = storage::FlashVaultStore::new(p.FLASH, p.DMA_CH2);
+    let mut buffered = BufferedVaultStorage::new();
+    let armed_boot = flash.load_into(&mut buffered).await;
+
+    // 4. Spawn radio task (or radio-free stub) and probe SX1276 RegVersion.
+    #[cfg(feature = "radio")]
+    let radio_probe = {
+        let pins = radio::hw::RadioPins {
+            spi0: p.SPI0,
+            sck: p.PIN_18,
+            mosi: p.PIN_19,
+            miso: p.PIN_16,
+            cs: p.PIN_17,
+            rst: p.PIN_20,
+            dio0: p.PIN_21,
+            dma_tx: p.DMA_CH0,
+            dma_rx: p.DMA_CH1,
+        };
+        spawner.spawn(radio::hw::radio_task(pins).unwrap());
+        match radio::RADIO_EVT_CH.receive().await {
+            radio::RadioEvent::Probe {
+                version,
+                available,
+                dio0_ok,
+                stage,
+            } => (available, version, dio0_ok, stage),
+            _ => (false, 0, false, "no_probe"),
+        }
+    };
+
+    #[cfg(not(feature = "radio"))]
+    let radio_probe = {
+        spawner.spawn(radio::radio_task().unwrap());
+        match radio::RADIO_EVT_CH.receive().await {
+            radio::RadioEvent::Probe {
+                version,
+                available,
+                dio0_ok,
+                stage,
+            } => (available, version, dio0_ok, stage),
+            _ => (false, 0, false, "no_probe"),
+        }
+    };
+    let (radio_available, radio_version, radio_dio0_ok, radio_stage) = radio_probe;
+
+    // 5. Initialize NodeEngine in .bss static cell (never on async task stack).
+    let now_ms = Instant::now().as_millis();
+    let state = RUNTIME_STATE.init(RuntimeState {
+        engine: NodeEngine::new(chip_uid, buffered, radio_available, armed_boot, now_ms),
+        rng,
+        radio_version,
+        radio_dio0_ok,
+        radio_stage,
+        pending_send_req_id: [None; 16],
+        pending_reboot: None,
+    });
+
+    // 6. Initialize USB CDC (zero WiFi/BLE) and spawn device/CDC/runtime tasks.
+    let usb_handle = usb::init_usb(p.USB, &chip_uid);
+    spawner.spawn(usb::usb_device_task(usb_handle.dev).unwrap());
+    spawner.spawn(usb::usb_cdc_task(usb_handle.cdc).unwrap());
+    spawner.spawn(runtime::runtime_task(state, flash, trng).unwrap());
+}
+
+==> firmware/src/radio.rs <==
+use aegis_node::engine::TxPacket;
+use aegis_proto::frame::{ModemPreset, FRAME_LEN};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+
+#[allow(dead_code)]
+pub enum RadioCommand {
+    Transmit(TxPacket),
+    SetConfig {
+        enabled: bool,
+        freq_hz: u32,
+        preset: ModemPreset,
+    },
+}
+
+#[allow(dead_code)]
+pub enum RadioEvent {
+    Probe {
+        version: u8,
+        available: bool,
+        dio0_ok: bool,
+        stage: &'static str,
+    },
+    Frame([u8; FRAME_LEN]),
+    TxDone {
+        ok: bool,
+        contact_id: Option<u8>,
+        channel_busy: bool,
+    },
+}
+
+pub static RADIO_CMD_CH: Channel<CriticalSectionRawMutex, RadioCommand, 8> = Channel::new();
+pub static RADIO_EVT_CH: Channel<CriticalSectionRawMutex, RadioEvent, 8> = Channel::new();
+
+#[cfg(not(feature = "radio"))]
+#[embassy_executor::task]
+pub async fn radio_task() {
+    RADIO_EVT_CH
+        .send(RadioEvent::Probe {
+            version: 0,
+            available: false,
+            dio0_ok: false,
+            stage: "disabled",
+        })
+        .await;
+}
+
+#[cfg(feature = "radio")]
+pub mod hw {
+    use super::*;
+    use embassy_futures::select::{select, Either};
+    use embassy_rp::{
+        gpio::{Input, Level, Output, Pull},
+        peripherals::{DMA_CH0, DMA_CH1, PIN_16, PIN_17, PIN_18, PIN_19, PIN_20, PIN_21, SPI0},
+        spi::{Config as SpiConfig, Spi},
+    };
+    use embassy_time::{with_timeout, Delay, Duration, Instant, Timer};
+    use embedded_hal_async::spi::SpiDevice;
+    use embedded_hal_bus::spi::ExclusiveDevice;
+    use lora_phy::{
+        iv::GenericSx127xInterfaceVariant,
+        mod_params::{Bandwidth, CodingRate, RxMode, SpreadingFactor},
+        sx127x::{Config as Sx127xConfig, Sx1276, Sx127x},
+        LoRa,
+    };
+
+    use crate::board::Irqs;
+
+    pub struct RadioPins<'d> {
+        pub spi0: embassy_rp::Peri<'d, SPI0>,
+        pub sck: embassy_rp::Peri<'d, PIN_18>,
+        pub mosi: embassy_rp::Peri<'d, PIN_19>,
+        pub miso: embassy_rp::Peri<'d, PIN_16>,
+        pub cs: embassy_rp::Peri<'d, PIN_17>,
+        pub rst: embassy_rp::Peri<'d, PIN_20>,
+        pub dio0: embassy_rp::Peri<'d, PIN_21>,
+        pub dma_tx: embassy_rp::Peri<'d, DMA_CH0>,
+        pub dma_rx: embassy_rp::Peri<'d, DMA_CH1>,
+    }
+
+    fn preset_params(preset: ModemPreset) -> (SpreadingFactor, Bandwidth, CodingRate) {
+        match preset {
+            ModemPreset::Fast => (SpreadingFactor::_7, Bandwidth::_500KHz, CodingRate::_4_5),
+            ModemPreset::Balanced => (SpreadingFactor::_9, Bandwidth::_500KHz, CodingRate::_4_5),
+            ModemPreset::Long => (SpreadingFactor::_10, Bandwidth::_500KHz, CodingRate::_4_5),
+        }
+    }
+
+    #[embassy_executor::task]
+    pub async fn radio_task(pins: RadioPins<'static>) {
+        let mut spi_cfg = SpiConfig::default();
+        spi_cfg.frequency = 1_000_000;
+
+        let spi = Spi::new(
+            pins.spi0,
+            pins.sck,
+            pins.mosi,
+            pins.miso,
+            pins.dma_tx,
+            pins.dma_rx,
+            Irqs,
+            spi_cfg,
+        );
+        let cs = Output::new(pins.cs, Level::High);
+        let mut spi_dev = match ExclusiveDevice::new(spi, cs, Delay) {
+            Ok(d) => d,
+            Err(_) => {
+                RADIO_EVT_CH
+                    .send(RadioEvent::Probe {
+                        version: 0,
+                        available: false,
+                        dio0_ok: false,
+                        stage: "spi_init_err",
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let mut rst = Output::new(pins.rst, Level::High);
+        rst.set_low();
+        Timer::after(Duration::from_millis(10)).await;
+        rst.set_high();
+        Timer::after(Duration::from_millis(10)).await;
+
+        // Probe SX1276 RegVersion (0x42 -> 0x12).
+        let mut reg_buf = [0x42u8, 0x00u8];
+        let reg_ver = if spi_dev.transfer_in_place(&mut reg_buf).await.is_ok() {
+            reg_buf[1]
+        } else {
+            0
+        };
+
+        if reg_ver != 0x12 {
+            RADIO_EVT_CH
+                .send(RadioEvent::Probe {
+                    version: reg_ver,
+                    available: false,
+                    dio0_ok: false,
+                    stage: "no_sx1276",
+                })
+                .await;
+            return;
+        }
+
+        let dio0 = Input::new(pins.dio0, Pull::Down);
+        let iv = match GenericSx127xInterfaceVariant::new(rst, dio0, None, None) {
+            Ok(iv) => iv,
+            Err(_) => {
+                RADIO_EVT_CH
+                    .send(RadioEvent::Probe {
+                        version: reg_ver,
+                        available: false,
+                        dio0_ok: false,
+                        stage: "iv_init_err",
+                    })
+                    .await;
+                return;
+            }
+        };
+        let sx = Sx127x::new(
+            spi_dev,
+            iv,
+            Sx127xConfig {
+                chip: Sx1276,
+                tcxo_used: false,
+                tx_boost: true,
+                rx_boost: false,
+            },
+        );
+        let mut lora = match LoRa::new(sx, false, Delay).await {
+            Ok(l) => l,
+            Err(_) => {
+                RADIO_EVT_CH
+                    .send(RadioEvent::Probe {
+                        version: reg_ver,
+                        available: false,
+                        dio0_ok: false,
+                        stage: "lora_init_err",
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        // Passive (RX-only, zero TX) CAD self-test: SX1276 raises CadDone on DIO0 within a few ms.
+        // If GP21 never sees it, the G0/DIO0 wire (or its solder joint) is open.
+        let dio0_ok = match lora.create_modulation_params(
+            SpreadingFactor::_7,
+            Bandwidth::_500KHz,
+            CodingRate::_4_5,
+            915_000_000,
+        ) {
+            Ok(mdltn) => {
+                if lora.prepare_for_cad(&mdltn).await.is_ok() {
+                    matches!(
+                        with_timeout(Duration::from_millis(250), lora.cad(&mdltn)).await,
+                        Ok(Ok(_))
+                    )
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let _ = lora.sleep(false).await;
+
+        RADIO_EVT_CH
+            .send(RadioEvent::Probe {
+                version: reg_ver,
+                available: true,
+                dio0_ok,
+                stage: if dio0_ok { "ready" } else { "dio0_timeout" },
+            })
+            .await;
+        let _ = lora.sleep(false).await;
+
+        let mut enabled = false;
+        let mut active_freq = 915_000_000u32;
+        let mut active_preset = ModemPreset::Fast;
+        let mut in_rx = false;
+        let mut rx_buf = [0u8; 255];
+
+        loop {
+            if !enabled {
+                if in_rx {
+                    let _ = lora.sleep(false).await;
+                    in_rx = false;
+                }
+                match RADIO_CMD_CH.receive().await {
+                    RadioCommand::SetConfig {
+                        enabled: en,
+                        freq_hz,
+                        preset,
+                    } => {
+                        enabled = en;
+                        active_freq = freq_hz;
+                        active_preset = preset;
+                    }
+                    RadioCommand::Transmit(pkt) => {
+                        RADIO_EVT_CH
+                            .send(RadioEvent::TxDone {
+                                ok: false,
+                                contact_id: pkt.contact_id,
+                                channel_busy: false,
+                            })
+                            .await;
+                    }
+                }
+                continue;
+            }
+
+            if !in_rx {
+                let (sf, bw, cr) = preset_params(active_preset);
+                if let Ok(mdltn) = lora.create_modulation_params(sf, bw, cr, active_freq) {
+                    if let Ok(rx_pkt) = lora.create_rx_packet_params(8, false, 255, true, false, &mdltn)
+                    {
+                        if lora
+                            .prepare_for_rx(RxMode::Continuous, &mdltn, &rx_pkt)
+                            .await
+                            .is_ok()
+                            && lora.start_rx().await.is_ok()
+                        {
+                            in_rx = true;
+                        }
+                    }
+                }
+                if !in_rx {
+                    Timer::after(Duration::from_millis(50)).await;
+                    continue;
+                }
+            }
+
+            match select(lora.wait_for_irq(), RADIO_CMD_CH.receive()).await {
+                Either::First(irq_res) => {
+                    if irq_res.is_ok() {
+                        let (sf, bw, cr) = preset_params(active_preset);
+                        if let Ok(mdltn) = lora.create_modulation_params(sf, bw, cr, active_freq) {
+                            if let Ok(rx_pkt) =
+                                lora.create_rx_packet_params(8, false, 255, true, false, &mdltn)
+                            {
+                                if let Ok(Some(lora_phy::mod_traits::IrqState::Done)) =
+                                    lora.get_irq_state().await
+                                {
+                                    if let Ok((len, _status)) =
+                                        lora.get_rx_result(&rx_pkt, &mut rx_buf).await
+                                    {
+                                        if len as usize == FRAME_LEN {
+                                            let mut frame = [0u8; FRAME_LEN];
+                                            frame.copy_from_slice(&rx_buf[..FRAME_LEN]);
+                                            let _ = RADIO_EVT_CH
+                                                .try_send(RadioEvent::Frame(frame));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = lora.clear_irq_status().await;
+                    }
+                }
+                Either::Second(cmd) => match cmd {
+                    RadioCommand::SetConfig {
+                        enabled: en,
+                        freq_hz,
+                        preset,
+                    } => {
+                        enabled = en;
+                        if !en {
+                            let _ = lora.sleep(false).await;
+                            in_rx = false;
+                        } else if preset != active_preset {
+                            active_preset = preset;
+                            active_freq = freq_hz;
+                            in_rx = false;
+                        } else if freq_hz != active_freq {
+                            active_freq = freq_hz;
+                            if lora.rx_switch_channel(active_freq).await.is_err() {
+                                in_rx = false;
+                            }
+                        }
+                    }
+                    RadioCommand::Transmit(pkt) => {
+                        let (ok, busy) = transmit_checked(&mut lora, &pkt).await;
+                        in_rx = false;
+                        let _ = RADIO_EVT_CH
+                            .send(RadioEvent::TxDone {
+                                ok,
+                                contact_id: pkt.contact_id,
+                                channel_busy: busy,
+                            })
+                            .await;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn transmit_checked<RK, DLY>(lora: &mut LoRa<RK, DLY>, pkt: &TxPacket) -> (bool, bool)
+    where
+        RK: lora_phy::mod_traits::RadioKind,
+        DLY: embedded_hal_async::delay::DelayNs,
+    {
+        let (sf, bw, cr) = preset_params(pkt.preset);
+        let Ok(mdltn) = lora.create_modulation_params(sf, bw, cr, pkt.freq_hz) else {
+            return (false, false);
+        };
+        let Ok(mut tx_pkt) = lora.create_tx_packet_params(8, false, true, false, &mdltn) else {
+            return (false, false);
+        };
+
+        // Listen-before-talk CAD: up to 5 attempts, 20-100ms initial jitter, doubled up to 800ms.
+        let mut backoff_ms = 20 + ((Instant::now().as_ticks() as u64) % 81);
+        let mut channel_clear = false;
+        for _attempt in 0..5 {
+            if lora.prepare_for_cad(&mdltn).await.is_err() {
+                return (false, false);
+            }
+            match with_timeout(Duration::from_secs(1), lora.cad(&mdltn)).await {
+                Ok(Ok(false)) => {
+                    channel_clear = true;
+                    break;
+                }
+                Ok(Ok(true)) => {
+                    Timer::after(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(800);
+                }
+                Ok(Err(_)) | Err(_) => return (false, false),
+            }
+        }
+
+        if !channel_clear {
+            return (false, true);
+        }
+
+        let power = (pkt.tx_power_dbm as i32).clamp(2, 20);
+        if lora
+            .prepare_for_tx(&mdltn, &mut tx_pkt, power, &pkt.frame)
+            .await
+            .is_err()
+        {
+            return (false, false);
+        }
+        match with_timeout(Duration::from_secs(5), lora.tx()).await {
+            Ok(Ok(())) => (true, false),
+            _ => (false, false),
+        }
+    }
+}
+
+==> firmware/src/runtime.rs <==
+use core::fmt::Write;
+use aegis_crypto::csprng::EntropyPool;
+use aegis_node::{
+    engine::{LockReason, NodeEngine, NodeEvent, RfMode, TxOutcome},
+    NodeError,
+};
+use aegis_proto::frame::ModemPreset;
+use aegis_vault::vault::VaultStatus;
+use embassy_futures::select::{select3, Either3};
+use embassy_rp::{peripherals::TRNG, trng::Trng};
+use embassy_time::{Duration, Instant, Timer};
+use heapless::String;
+use serde::Deserialize;
+
+use crate::{
+    board::{BOARD_NAME, FW_VERSION, IMAGE_NAME},
+    radio::{RadioCommand, RadioEvent, RADIO_CMD_CH, RADIO_EVT_CH},
+    storage::FlashVaultStore,
+    usb::{MAX_USB_REPLY_LEN, USB_IN_CH, USB_OUT_CH},
+};
+
+#[derive(Deserialize)]
+struct UsbRequest<'a> {
+    id: u64,
+    op: Option<&'a str>,
+    cmd: Option<&'a str>,
+    label: Option<&'a str>,
+    pin: Option<&'a str>,
+    duress_pin: Option<&'a str>,
+    relay_while_locked: Option<bool>,
+    unix_seconds: Option<u64>,
+    unix_ms: Option<u64>,
+    enabled: Option<bool>,
+    armed: Option<bool>,
+    tx_power_dbm: Option<i8>,
+    preset: Option<&'a str>,
+    modulation: Option<&'a str>,
+    rf_mode: Option<&'a str>,
+    cover_traffic: Option<bool>,
+    cover_mean_secs: Option<u16>,
+    key_hex: Option<&'a str>,
+    contact_id: Option<u8>,
+    peer: Option<&'a str>,
+    text: Option<&'a str>,
+    record: Option<&'a str>,
+    offer: Option<&'a str>,
+    replace: Option<bool>,
+}
+
+pub enum RebootAction {
+    Normal,
+    Bootsel,
+}
+
+pub struct RuntimeState {
+    pub engine: NodeEngine,
+    pub rng: EntropyPool,
+    pub radio_version: u8,
+    pub radio_dio0_ok: bool,
+    pub radio_stage: &'static str,
+    pub pending_send_req_id: [Option<u64>; 16],
+    pub pending_reboot: Option<RebootAction>,
+}
+
+#[embassy_executor::task]
+pub async fn runtime_task(
+    state: &'static mut RuntimeState,
+    mut flash: FlashVaultStore<'static>,
+    mut trng: Trng<'static, TRNG>,
+) {
+    let mut last_freq_hz = state.engine.current_freq_hz(now_ms());
+    let mut last_rf_enabled = state.engine.status(now_ms()).rf_enabled;
+
+    if last_rf_enabled {
+        let st = state.engine.status(now_ms());
+        let _ = RADIO_CMD_CH
+            .send(RadioCommand::SetConfig {
+                enabled: true,
+                freq_hz: last_freq_hz,
+                preset: st.preset,
+            })
+            .await;
+    }
+
+    loop {
+        if state.rng.needs_reseed() {
+            let mut seed = [0u8; 32];
+            trng.fill_bytes(&mut seed).await;
+            let _ = state.rng.reseed(&seed);
+        }
+
+        match select3(
+            USB_IN_CH.receive(),
+            RADIO_EVT_CH.receive(),
+            Timer::after(Duration::from_millis(50)),
+        )
+        .await
+        {
+            Either3::First(line) => {
+                let t = now_ms();
+                handle_usb_line(state, &line, t);
+            }
+            Either3::Second(evt) => {
+                let t = now_ms();
+                match evt {
+                    RadioEvent::Probe {
+                        version,
+                        available,
+                        dio0_ok,
+                        stage,
+                    } => {
+                        state.radio_version = version;
+                        state.radio_dio0_ok = dio0_ok;
+                        state.radio_stage = stage;
+                        let _ = available;
+                    }
+                    RadioEvent::Frame(frame) => {
+                        state.engine.on_rf_frame(&frame, &mut state.rng, t);
+                    }
+                    RadioEvent::TxDone {
+                        ok,
+                        contact_id,
+                        channel_busy,
+                    } => {
+                        state.engine.notify_tx_outcome(ok, contact_id, channel_busy);
+                    }
+                }
+            }
+            Either3::Third(()) => {}
+        }
+
+        let t = now_ms();
+        state.engine.tick(&mut state.rng, t);
+
+        // 1. Flush all encrypted flash mutations BEFORE transmitting frames or emitting UI events.
+        while let Some(op) = state.engine.pop_pending_flash_op() {
+            let _ = flash.apply_op(op, &state.engine.storage).await;
+        }
+
+        // 2. Push RF config changes if FHSS slot or RF enable changed.
+        let st = state.engine.status(t);
+        let cur_freq = state.engine.current_freq_hz(t);
+        if st.rf_enabled != last_rf_enabled || (st.rf_enabled && cur_freq != last_freq_hz) {
+            last_rf_enabled = st.rf_enabled;
+            last_freq_hz = cur_freq;
+            let _ = RADIO_CMD_CH.try_send(RadioCommand::SetConfig {
+                enabled: st.rf_enabled,
+                freq_hz: cur_freq,
+                preset: st.preset,
+            });
+        }
+
+        // 3. Dispatch outbound frames to radio task.
+        while let Some(pkt) = state.engine.pop_tx_packet() {
+            let _ = RADIO_CMD_CH.try_send(RadioCommand::Transmit(pkt));
+        }
+
+        // 4. Emit asynchronous USB events and resolve pending send requests.
+        while let Some(ev) = state.engine.pop_event() {
+            emit_node_event(state, ev);
+        }
+
+        // 5. Execute deferred reboot/BOOTSEL after flushing flash & letting USB CDC drain reply.
+        if let Some(action) = state.pending_reboot.take() {
+            Timer::after(Duration::from_millis(150)).await;
+            match action {
+                RebootAction::Bootsel => {
+                    embassy_rp::rom_data::reset_to_usb_boot(0, 0);
+                }
+                RebootAction::Normal => {
+                    cortex_m::peripheral::SCB::sys_reset();
+                }
+            }
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    Instant::now().as_millis()
+}
+
+fn handle_usb_line(state: &mut RuntimeState, line: &str, t: u64) {
+    let Ok((req, _)) = serde_json_core::from_str::<UsbRequest<'_>>(line) else {
+        send_err(0, "BAD_REQUEST");
+        return;
+    };
+    let Some(op_name) = req.op.or(req.cmd) else {
+        send_err(req.id, "BAD_REQUEST");
+        return;
+    };
+
+    let mut out = String::<MAX_USB_REPLY_LEN>::new();
+    match op_name {
+        "status" => {
+            let st = state.engine.status(t);
+            let unlocked = st.vault_status == VaultStatus::Unlocked;
+            let provisioned = st.vault_status != VaultStatus::Unprovisioned;
+            let wiped = st.vault_status == VaultStatus::WipedOrFaulted;
+            let lbl = st.label.as_deref().unwrap_or("");
+            let _ = write!(
+                out,
+                "{{\"id\":{},\"ok\":true,\"result\":{{\"board\":\"{}\",\"firmware_version\":\"{}\",\"image\":\"{}\",\"provisioned\":{},\"unlocked\":{},\"locked_out_wiped\":{},\"label\":\"{}\",\"radio_available\":{},\"radio_version\":{},\"radio_dio0_ok\":{},\"radio_stage\":\"{}\",\"rf_enabled\":{},\"armed_next_boot\":{},\"relay_while_locked\":{},\"tx_power_dbm\":{},\"preset\":\"{}\",\"rf_mode\":\"{}\",\"cover_traffic\":{},\"cover_mean_secs\":{},\"has_mesh_rf_key\":{},\"time_valid\":{},\"unix_seconds\":{},\"contacts_count\":{},\"counters\":{{\"tx_attempts\":{},\"tx_ok\":{},\"rx_ok\":{},\"rx_crc_bad\":{},\"auth_fail\":{},\"replay_drop\":{},\"forwards\":{},\"chaff_tx\":{}}}}}}}\n",
+                req.id,
+                BOARD_NAME,
+                FW_VERSION,
+                IMAGE_NAME,
+                provisioned,
+                unlocked,
+                wiped,
+                lbl,
+                st.radio_available,
+                state.radio_version,
+                state.radio_dio0_ok,
+                state.radio_stage,
+                st.rf_enabled,
+                st.armed_next_boot,
+                st.relay_while_locked,
+                st.tx_power_dbm,
+                st.preset.as_str(),
+                st.rf_mode.as_str(),
+                st.cover_traffic,
+                st.cover_mean_secs,
+                st.has_mesh_rf_key,
+                st.time_valid,
+                st.unix_seconds,
+                st.contacts_count,
+                st.counters.tx_attempts,
+                st.counters.tx_ok,
+                st.counters.rx_ok,
+                st.counters.rx_crc_bad,
+                st.counters.auth_fail,
+                st.counters.replay_drop,
+                st.counters.forwards,
+                st.counters.chaff_tx,
+            );
+            let _ = USB_OUT_CH.try_send(out);
+        }
+        "provision" => {
+            let (Some(lbl), Some(pin)) = (req.label, req.pin) else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state.engine.provision(
+                lbl,
+                pin.as_bytes(),
+                req.duress_pin.map(|d| d.as_bytes()),
+                req.relay_while_locked.unwrap_or(false),
+                &mut state.rng,
+                t,
+            ) {
+                Ok(()) => {
+                    let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"provisioned\":true,\"unlocked\":true}}}}\n", req.id);
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "unlock" => {
+            let Some(pin) = req.pin else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state.engine.unlock(pin.as_bytes(), &mut state.rng, t) {
+                Ok(aegis_vault::vault::UnlockOutcome::Unlocked { contacts_count }) => {
+                    let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"unlocked\":true,\"contacts_count\":{}}}}}\n", req.id, contacts_count);
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "lock" => {
+            state.engine.lock(LockReason::Manual);
+            let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"unlocked\":false}}}}\n", req.id);
+            let _ = USB_OUT_CH.try_send(out);
+        }
+        "panic_wipe" => match state.engine.panic_wipe() {
+            Ok(()) => {
+                let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"wiped\":true}}}}\n", req.id);
+                let _ = USB_OUT_CH.try_send(out);
+            }
+            Err(e) => send_err(req.id, err_str(e)),
+        },
+        "time_set" | "time_sync" => {
+            let unix_s = req.unix_seconds.or_else(|| req.unix_ms.map(|ms| ms / 1000));
+            let Some(unix_s) = unix_s else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state.engine.set_time(unix_s, t) {
+                Ok(()) => {
+                    let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"time_valid\":true,\"unix_seconds\":{}}}}}\n", req.id, unix_s);
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "rf_enable" => {
+            let Some(en) = req.enabled else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state.engine.rf_enable(en, t) {
+                Ok(()) => {
+                    let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"rf_enabled\":{}}}}}\n", req.id, en);
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "rf_arm_next_boot" => {
+            let armed = req.armed.unwrap_or(true);
+            match state.engine.rf_arm_next_boot(armed, t) {
+                Ok(()) => {
+                    let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"armed_next_boot\":{}}}}}\n", req.id, armed);
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "rf_config_set" => {
+            let preset = match req.preset.or(req.modulation) {
+                Some("fast") => Some(ModemPreset::Fast),
+                Some("balanced") => Some(ModemPreset::Balanced),
+                Some("long") => Some(ModemPreset::Long),
+                Some(_) => {
+                    send_err(req.id, "BAD_REQUEST");
+                    return;
+                }
+                None => None,
+            };
+            let mode = match req.rf_mode {
+                Some("fixed") => Some(RfMode::Fixed),
+                Some("fhss") => Some(RfMode::Fhss),
+                Some(_) => {
+                    send_err(req.id, "BAD_REQUEST");
+                    return;
+                }
+                None => None,
+            };
+            match state.engine.rf_config_set(
+                req.tx_power_dbm,
+                preset,
+                mode,
+                req.cover_traffic,
+                req.cover_mean_secs,
+                req.relay_while_locked,
+                &mut state.rng,
+                t,
+            ) {
+                Ok(()) => {
+                    let st = state.engine.status(t);
+                    let _ = write!(
+                        out,
+                        "{{\"id\":{},\"ok\":true,\"result\":{{\"tx_power_dbm\":{},\"preset\":\"{}\",\"rf_mode\":\"{}\",\"cover_traffic\":{},\"relay_while_locked\":{}}}}}\n",
+                        req.id,
+                        st.tx_power_dbm,
+                        st.preset.as_str(),
+                        st.rf_mode.as_str(),
+                        st.cover_traffic,
+                        st.relay_while_locked
+                    );
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "mesh_rf_key_set" => {
+            let Some(khex) = req.key_hex else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            let mut key = [0u8; 32];
+            let mut generated = false;
+            if khex == "generate" {
+                if state.rng.fill_bytes_checked(&mut key).is_err() {
+                    send_err(req.id, "RNG_FAULT");
+                    return;
+                }
+                generated = true;
+            } else if !parse_hex32(khex, &mut key) {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            }
+            match state.engine.mesh_rf_key_set(key, &mut state.rng, t) {
+                Ok(()) => {
+                    let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"has_mesh_rf_key\":true", req.id);
+                    if generated {
+                        let _ = out.push_str(",\"key_hex\":\"");
+                        for b in key {
+                            let _ = write!(out, "{:02x}", b);
+                        }
+                        let _ = out.push('"');
+                    }
+                    let _ = out.push_str("}}\n");
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "contacts" => match state.engine.contacts() {
+            Ok(list) => {
+                let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"contacts\":[", req.id);
+                for (i, c) in list.iter().enumerate() {
+                    if i > 0 {
+                        let _ = out.push(',');
+                    }
+                    let _ = write!(
+                        out,
+                        "{{\"contact_id\":{},\"pubkey_fp\":\"{}\",\"blocked\":{},\"ns\":{},\"nr\":{}}}",
+                        c.contact_id, c.pubkey_fp, c.blocked, c.ns, c.nr
+                    );
+                }
+                let _ = out.push_str("]}}\n");
+                let _ = USB_OUT_CH.try_send(out);
+            }
+            Err(e) => send_err(req.id, err_str(e)),
+        },
+        "send" => {
+            let cid_opt = req
+                .contact_id
+                .or_else(|| req.peer.and_then(|p| p.parse::<u8>().ok()));
+            let (Some(cid), Some(txt)) = (cid_opt, req.text) else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state.engine.send_text(cid, txt.as_bytes(), &mut state.rng, t) {
+                Ok(()) => {
+                    if cid >= 1 && cid <= 16 {
+                        state.pending_send_req_id[(cid - 1) as usize] = Some(req.id);
+                    }
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "block" | "unblock" => {
+            let Some(cid) = req.contact_id else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            let blk = op_name == "block";
+            match state.engine.block_contact(cid, blk, &mut state.rng, t) {
+                Ok(()) => {
+                    let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"contact_id\":{},\"blocked\":{}}}}}\n", req.id, cid, blk);
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "contact_delete" => {
+            let Some(cid) = req.contact_id else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state.engine.delete_contact(cid, t) {
+                Ok(()) => {
+                    let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"deleted\":{}}}}}\n", req.id, cid);
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "pair_offer" => match state.engine.pair_offer(&mut state.rng, t) {
+            Ok(rec) => {
+                let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"record\":\"{}\"}}}}\n", req.id, rec);
+                let _ = USB_OUT_CH.try_send(out);
+            }
+            Err(e) => send_err(req.id, err_str(e)),
+        },
+        "pair_respond" => {
+            let Some(rec) = req.record.or(req.offer) else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state.engine.pair_respond(rec, &mut state.rng, t) {
+                Ok((resp, conf, sas, fp)) => {
+                    let _ = write!(
+                        out,
+                        "{{\"id\":{},\"ok\":true,\"result\":{{\"response\":\"{}\",\"confirm\":\"{}\",\"fingerprint\":\"{}\",\"sas_words\":[\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"]}}}}\n",
+                        req.id, resp, conf, fp, sas[0], sas[1], sas[2], sas[3], sas[4], sas[5]
+                    );
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "pair_import_response" => {
+            let Some(rec) = req.record else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state.engine.pair_import_response(rec, t) {
+                Ok((conf, sas, fp)) => {
+                    let _ = write!(
+                        out,
+                        "{{\"id\":{},\"ok\":true,\"result\":{{\"confirm\":\"{}\",\"fingerprint\":\"{}\",\"sas_words\":[\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"]}}}}\n",
+                        req.id, conf, fp, sas[0], sas[1], sas[2], sas[3], sas[4], sas[5]
+                    );
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "pair_confirm" => {
+            let Some(rec) = req.record else {
+                send_err(req.id, "BAD_REQUEST");
+                return;
+            };
+            match state
+                .engine
+                .pair_confirm(rec, req.replace.unwrap_or(false), &mut state.rng, t)
+            {
+                Ok((cid, fp, sas)) => {
+                    let _ = write!(
+                        out,
+                        "{{\"id\":{},\"ok\":true,\"result\":{{\"contact_id\":{},\"fingerprint\":\"{}\",\"sas_words\":[\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"]}}}}\n",
+                        req.id, cid, fp, sas[0], sas[1], sas[2], sas[3], sas[4], sas[5]
+                    );
+                    let _ = USB_OUT_CH.try_send(out);
+                }
+                Err(e) => send_err(req.id, err_str(e)),
+            }
+        }
+        "pair_abort" => {
+            state.engine.pair_abort();
+            let _ = write!(out, "{{\"id\":{},\"ok\":true,\"result\":{{\"aborted\":true}}}}\n", req.id);
+            let _ = USB_OUT_CH.try_send(out);
+        }
+        "reboot_bootsel" | "bootsel" => {
+            state.engine.lock(LockReason::Manual);
+            let _ = state.engine.rf_enable(false, t);
+            let _ = write!(
+                out,
+                "{{\"id\":{},\"ok\":true,\"result\":{{\"rebooting\":\"bootsel\"}}}}\n",
+                req.id
+            );
+            let _ = USB_OUT_CH.try_send(out);
+            state.pending_reboot = Some(RebootAction::Bootsel);
+        }
+        "reboot" => {
+            state.engine.lock(LockReason::Manual);
+            let _ = state.engine.rf_enable(false, t);
+            let _ = write!(
+                out,
+                "{{\"id\":{},\"ok\":true,\"result\":{{\"rebooting\":\"normal\"}}}}\n",
+                req.id
+            );
+            let _ = USB_OUT_CH.try_send(out);
+            state.pending_reboot = Some(RebootAction::Normal);
+        }
+        _ => send_err(req.id, "UNKNOWN_OP"),
+    }
+}
+
+fn emit_node_event(state: &mut RuntimeState, ev: NodeEvent) {
+    let mut out = String::<MAX_USB_REPLY_LEN>::new();
+    match ev {
+        NodeEvent::Received {
+            contact_id,
+            n,
+            epoch,
+            text,
+        } => {
+            let txt = core::str::from_utf8(&text).unwrap_or("");
+            let _ = write!(
+                out,
+                "{{\"event\":\"received\",\"contact_id\":{},\"n\":{},\"epoch\":{},\"text\":\"",
+                contact_id, n, epoch
+            );
+            push_json_escaped(&mut out, txt);
+            let _ = out.push_str("\"}\n");
+            let _ = USB_OUT_CH.try_send(out);
+        }
+        NodeEvent::TxResult { contact_id, status } => {
+            let st_str = match status {
+                TxOutcome::Acknowledged => "ACKNOWLEDGED",
+                TxOutcome::Unconfirmed => "UNCONFIRMED",
+                TxOutcome::ContactBlocked => "CONTACT_BLOCKED",
+                TxOutcome::ChannelBusy => "CHANNEL_BUSY",
+            };
+            if contact_id >= 1 && contact_id <= 16 {
+                if let Some(req_id) = state.pending_send_req_id[(contact_id - 1) as usize].take() {
+                    if status == TxOutcome::ContactBlocked || status == TxOutcome::ChannelBusy {
+                        send_err(req_id, st_str);
+                        return;
+                    }
+                    let mut rep = String::<MAX_USB_REPLY_LEN>::new();
+                    let _ = write!(
+                        rep,
+                        "{{\"id\":{},\"ok\":true,\"result\":{{\"status\":\"{}\"}}}}\n",
+                        req_id, st_str
+                    );
+                    let _ = USB_OUT_CH.try_send(rep);
+                    return;
+                }
+            }
+            let _ = write!(
+                out,
+                "{{\"event\":\"tx_result\",\"contact_id\":{},\"status\":\"{}\"}}\n",
+                contact_id, st_str
+            );
+            let _ = USB_OUT_CH.try_send(out);
+        }
+        NodeEvent::VaultLocked { reason } => {
+            let r = match reason {
+                LockReason::Manual => "manual",
+                LockReason::Idle => "idle",
+                LockReason::Panic => "panic",
+            };
+            let _ = write!(out, "{{\"event\":\"vault_locked\",\"reason\":\"{}\"}}\n", r);
+            let _ = USB_OUT_CH.try_send(out);
+        }
+    }
+}
+
+fn push_json_escaped(out: &mut String<MAX_USB_REPLY_LEN>, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                let _ = out.push_str("\\\"");
+            }
+            '\\' => {
+                let _ = out.push_str("\\\\");
+            }
+            '\n' => {
+                let _ = out.push_str("\\n");
+            }
+            '\r' => {
+                let _ = out.push_str("\\r");
+            }
+            '\t' => {
+                let _ = out.push_str("\\t");
+            }
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => {
+                let _ = out.push(c);
+            }
+        }
+    }
+}
+
+fn send_err(id: u64, code: &str) {
+    let mut out = String::<MAX_USB_REPLY_LEN>::new();
+    let _ = write!(out, "{{\"id\":{},\"ok\":false,\"error\":\"{}\"}}\n", id, code);
+    let _ = USB_OUT_CH.try_send(out);
+}
+
+fn parse_hex32(hex: &str, out: &mut [u8; 32]) -> bool {
+    if hex.len() != 64 {
+        return false;
+    }
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let Some(hi) = hex_val(bytes[2 * i]) else {
+            return false;
+        };
+        let Some(lo) = hex_val(bytes[2 * i + 1]) else {
+            return false;
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    true
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn err_str(e: NodeError) -> &'static str {
+    match e {
+        NodeError::NotProvisioned => "NOT_PROVISIONED",
+        NodeError::AlreadyProvisioned => "ALREADY_PROVISIONED",
+        NodeError::Locked => "LOCKED",
+        NodeError::UnlockFailed => "UNLOCK_FAILED",
+        NodeError::VaultWiped => "VAULT_WIPED",
+        NodeError::StorageFault => "STORAGE_FAULT",
+        NodeError::RadioMustBeOff => "RADIO_MUST_BE_OFF",
+        NodeError::RadioUnavailable => "RADIO_UNAVAILABLE",
+        NodeError::RadioOff => "RADIO_OFF",
+        NodeError::TimeUnset => "TIME_UNSET",
+        NodeError::TimeRollback => "TIME_ROLLBACK",
+        NodeError::ContactBlocked => "CONTACT_BLOCKED",
+        NodeError::ContactNotFound => "CONTACT_NOT_FOUND",
+        NodeError::NoFreeContactSlot => "NO_FREE_CONTACT_SLOT",
+        NodeError::DuplicateContact => "DUPLICATE_CONTACT",
+        NodeError::Busy => "BUSY",
+        NodeError::BadRequest => "BAD_REQUEST",
+        NodeError::RngFault => "RNG_FAULT",
+        NodeError::PairingExpired => "PAIRING_EXPIRED",
+        NodeError::NoActivePairing => "NO_ACTIVE_PAIRING",
+        NodeError::InvalidPairingRecord => "INVALID_PAIRING_RECORD",
+        NodeError::MissingMeshRfKey => "MISSING_MESH_RF_KEY",
+    }
+}
+
+==> firmware/src/storage.rs <==
+use aegis_vault::vault::{
+    BufferedVaultStorage, FlashOp, VaultMeta, KEY_CONTACT_BASE, KEY_CORE, KEY_META, MAX_CONTACTS,
+    MAX_RECORD_BYTES, META_LEN,
+};
+use embassy_rp::{
+    flash::{Async, Flash},
+    peripherals::{DMA_CH2, FLASH},
+};
+use sequential_storage::{
+    cache::{Cache, Uncached},
+    map::{MapConfig, MapStorage},
+};
+
+use crate::board::Irqs;
+
+pub const FLASH_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+pub const VAULT_FLASH_START: u32 = 0x003E_0000;
+pub const VAULT_FLASH_END: u32 = 0x0040_0000;
+
+pub struct FlashVaultStore<'d> {
+    map: MapStorage<u8, Flash<'d, FLASH, Async, FLASH_TOTAL_BYTES>, Cache<Uncached, Uncached, Uncached, u8>>,
+    work_buf: [u8; 4096],
+}
+
+impl<'d> FlashVaultStore<'d> {
+    pub fn new(
+        flash_periph: embassy_rp::Peri<'d, FLASH>,
+        dma_ch2: embassy_rp::Peri<'d, DMA_CH2>,
+    ) -> Self {
+        let flash = Flash::<FLASH, Async, FLASH_TOTAL_BYTES>::new(flash_periph, dma_ch2, Irqs);
+        let map = MapStorage::new(
+            flash,
+            const { MapConfig::new(VAULT_FLASH_START..VAULT_FLASH_END) },
+            Cache::new_uncached(),
+        );
+        Self {
+            map,
+            work_buf: [0u8; 4096],
+        }
+    }
+
+    /// Loads `VaultMeta`, `VaultCore`, and active encrypted contact slots into RAM cache.
+    /// Returns `true` if one-shot `armed_next_boot` was safely cleared and persisted at boot.
+    pub async fn load_into(&mut self, buffered: &mut BufferedVaultStorage) -> bool {
+        let mut armed_boot = false;
+        let loaded_meta = match self.map.fetch_item::<&[u8]>(&mut self.work_buf, &KEY_META).await {
+            Ok(Some(meta_slice)) => VaultMeta::from_bytes(meta_slice).ok(),
+            _ => None,
+        };
+        if let Some(mut meta) = loaded_meta {
+            if meta.armed_next_boot {
+                meta.armed_next_boot = false;
+                let bytes = meta.to_bytes();
+                if self
+                    .map
+                    .store_item(&mut self.work_buf, &KEY_META, &bytes.as_slice())
+                    .await
+                    .is_ok()
+                {
+                    armed_boot = true;
+                    let _ = buffered.seed_from_flash(KEY_META, &bytes);
+                } else {
+                    meta.armed_next_boot = true;
+                    let _ = buffered.seed_from_flash(KEY_META, &meta.to_bytes());
+                }
+            } else {
+                let _ = buffered.seed_from_flash(KEY_META, &meta.to_bytes());
+            }
+        }
+
+        if let Ok(Some(core_slice)) = self.map.fetch_item::<&[u8]>(&mut self.work_buf, &KEY_CORE).await {
+            let _ = buffered.seed_from_flash(KEY_CORE, core_slice);
+        }
+
+        for slot in 0..MAX_CONTACTS {
+            let k = KEY_CONTACT_BASE + slot as u8;
+            if let Ok(Some(rec_slice)) = self.map.fetch_item::<&[u8]>(&mut self.work_buf, &k).await {
+                let _ = buffered.seed_from_flash(k, rec_slice);
+            }
+        }
+        armed_boot
+    }
+
+    /// Applies one pending `FlashOp` durably to QSPI flash.
+    pub async fn apply_op(&mut self, op: FlashOp, buffered: &BufferedVaultStorage) -> Result<(), ()> {
+        match op {
+            FlashOp::Save(key) => {
+                let Some(slice) = buffered.peek_key(key) else {
+                    return Ok(());
+                };
+                if slice.len() > MAX_RECORD_BYTES && key != KEY_META {
+                    return Err(());
+                }
+                let mut local = [0u8; MAX_RECORD_BYTES];
+                let len = slice.len().min(MAX_RECORD_BYTES);
+                local[..len].copy_from_slice(&slice[..len]);
+                let arg: &[u8] = if key == KEY_META {
+                    &local[..META_LEN.min(len)]
+                } else {
+                    &local[..len]
+                };
+                self.map
+                    .store_item(&mut self.work_buf, &key, &arg)
+                    .await
+                    .map_err(|_| ())
+            }
+            FlashOp::Delete(key) => self
+                .map
+                .remove_item(&mut self.work_buf, &key)
+                .await
+                .map_err(|_| ()),
+            FlashOp::WipeAll => self.map.erase_all().await.map_err(|_| ()),
+        }
+    }
+}
+
+==> firmware/src/usb.rs <==
+use core::fmt::Write;
+use embassy_futures::select::{select, Either};
+use embassy_rp::{peripherals::USB, usb::Driver};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+use embassy_usb::{
+    class::cdc_acm::{CdcAcmClass, State},
+    Builder, Config as UsbConfig, UsbDevice,
+};
+use heapless::String;
+use static_cell::StaticCell;
+
+use crate::board::{BOARD_NAME, IMAGE_NAME, Irqs};
+
+pub const MAX_USB_REQ_LEN: usize = 2560;
+pub const MAX_USB_REPLY_LEN: usize = 2560;
+
+pub static USB_IN_CH: Channel<CriticalSectionRawMutex, String<MAX_USB_REQ_LEN>, 4> =
+    Channel::new();
+pub static USB_OUT_CH: Channel<CriticalSectionRawMutex, String<MAX_USB_REPLY_LEN>, 4> =
+    Channel::new();
+
+static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+static CDC_STATE: StaticCell<State<'static>> = StaticCell::new();
+
+pub struct UsbHandle {
+    pub dev: UsbDevice<'static, Driver<'static, USB>>,
+    pub cdc: CdcAcmClass<'static, Driver<'static, USB>>,
+}
+
+pub fn init_usb(
+    usb: embassy_rp::Peri<'static, USB>,
+    chip_uid: &[u8; 8],
+) -> UsbHandle {
+    static SERIAL_STR: StaticCell<String<24>> = StaticCell::new();
+    let serial = SERIAL_STR.init(String::new());
+    for &b in chip_uid {
+        let _ = write!(serial, "{:02x}", b);
+    }
+
+    let driver = Driver::new(usb, Irqs);
+    let mut cfg = UsbConfig::new(0x2e8a, 0xa350);
+    cfg.manufacturer = Some("AEGIS-LoRa");
+    cfg.product = Some(IMAGE_NAME);
+    cfg.serial_number = Some(serial.as_str());
+    cfg.max_power = 250;
+    cfg.max_packet_size_0 = 64;
+
+    let config_desc = CONFIG_DESC.init([0; 256]);
+    let bos_desc = BOS_DESC.init([0; 256]);
+    let control_buf = CONTROL_BUF.init([0; 64]);
+    let state = CDC_STATE.init(State::new());
+
+    let mut builder = Builder::new(driver, cfg, config_desc, bos_desc, &mut [], control_buf);
+    let cdc = CdcAcmClass::new(&mut builder, state, 64);
+    let dev = builder.build();
+    let _ = BOARD_NAME;
+    UsbHandle { dev, cdc }
+}
+
+#[embassy_executor::task]
+pub async fn usb_device_task(mut dev: UsbDevice<'static, Driver<'static, USB>>) {
+    dev.run().await;
+}
+
+#[embassy_executor::task]
+pub async fn usb_cdc_task(mut cdc: CdcAcmClass<'static, Driver<'static, USB>>) {
+    loop {
+        cdc.wait_connection().await;
+        let _ = run_cdc_session(&mut cdc).await;
+    }
+}
+
+async fn run_cdc_session(cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>) -> Result<(), ()> {
+    let mut rx_pkt = [0u8; 64];
+    let mut line_buf = [0u8; MAX_USB_REQ_LEN];
+    let mut line_len = 0usize;
+    let mut discarding = false;
+
+    loop {
+        match select(cdc.read_packet(&mut rx_pkt), USB_OUT_CH.receive()).await {
+            Either::First(read_res) => {
+                let n = read_res.map_err(|_| ())?;
+                for &b in &rx_pkt[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if discarding {
+                            discarding = false;
+                            line_len = 0;
+                            let mut err = String::<MAX_USB_REPLY_LEN>::new();
+                            let _ = err.push_str("{\"id\":0,\"ok\":false,\"error\":\"LINE_TOO_LONG\"}\n");
+                            let _ = USB_OUT_CH.try_send(err);
+                            continue;
+                        }
+                        if line_len > 0 {
+                            if let Ok(s) = core::str::from_utf8(&line_buf[..line_len]) {
+                                let mut req = String::<MAX_USB_REQ_LEN>::new();
+                                if req.push_str(s).is_ok() {
+                                    if USB_IN_CH.try_send(req).is_err() {
+                                        let mut busy = String::<MAX_USB_REPLY_LEN>::new();
+                                        let _ = busy.push_str("{\"id\":0,\"ok\":false,\"error\":\"BUSY\"}\n");
+                                        let _ = USB_OUT_CH.try_send(busy);
+                                    }
+                                }
+                            } else {
+                                let mut bad = String::<MAX_USB_REPLY_LEN>::new();
+                                let _ = bad.push_str("{\"id\":0,\"ok\":false,\"error\":\"BAD_REQUEST\"}\n");
+                                let _ = USB_OUT_CH.try_send(bad);
+                            }
+                            line_len = 0;
+                        }
+                    } else if !discarding {
+                        if line_len >= MAX_USB_REQ_LEN {
+                            discarding = true;
+                        } else {
+                            line_buf[line_len] = b;
+                            line_len += 1;
+                        }
+                    }
+                }
+            }
+            Either::Second(out_msg) => {
+                write_all_cdc(cdc, out_msg.as_bytes()).await?;
+                while let Ok(more) = USB_OUT_CH.try_receive() {
+                    write_all_cdc(cdc, more.as_bytes()).await?;
+                }
+            }
+        }
+    }
+}
+
+async fn write_all_cdc(
+    cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>,
+    data: &[u8],
+) -> Result<(), ()> {
+    for chunk in data.chunks(64) {
+        cdc.write_packet(chunk).await.map_err(|_| ())?;
+    }
+    if data.len() % 64 == 0 {
+        cdc.write_packet(&[]).await.map_err(|_| ())?;
+    }
+    Ok(())
+}

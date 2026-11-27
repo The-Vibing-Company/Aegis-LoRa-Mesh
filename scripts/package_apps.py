@@ -14,6 +14,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import stat
+import sys
 import tarfile
 import time
 import zipfile
@@ -21,6 +22,12 @@ import zipfile
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT_DIR / "dist"
 ASSETS_DIR = ROOT_DIR / "assets"
+
+try:
+    sys.path.insert(0, str(ROOT_DIR / "host"))
+    from aegis_host import __version__ as DEFAULT_APP_VERSION
+except Exception:
+    DEFAULT_APP_VERSION = "0.1.0"
 
 DESKTOP_ENTRY = """[Desktop Entry]
 Type=Application
@@ -500,7 +507,11 @@ def package_release(*, version: str, out_dir: Path) -> list[Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build AEGIS-LoRa multi-platform release apps")
-    parser.add_argument("--version", default="0.1.0", help="Release version string (default: 0.1.0)")
+    parser.add_argument(
+        "--version",
+        default=DEFAULT_APP_VERSION,
+        help=f"Release version string (default: {DEFAULT_APP_VERSION})",
+    )
     parser.add_argument("--out-dir", default=str(DIST_DIR / "release"), help="Output directory")
     args = parser.parse_args()
 

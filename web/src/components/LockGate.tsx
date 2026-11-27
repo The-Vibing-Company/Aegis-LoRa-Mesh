@@ -125,7 +125,7 @@ export function LockGate() {
                     type="text"
                     class="input"
                     placeholder="alice"
-                    maxlength={24}
+                    maxlength={32}
                     value={label()}
                     onInput={(e) => setLabel(e.currentTarget.value)}
                   />

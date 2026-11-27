@@ -2,6 +2,7 @@ import { For, Show } from "solid-js";
 import { isBoardUnlocked, isDio0Ok, useStation } from "../store.ts";
 import {
   IconClock,
+  IconDownload,
   IconLock,
   IconMoon,
   IconPower,
@@ -120,6 +121,18 @@ export function TopBar() {
       </div>
 
       <div class="mui-topbar-right">
+        <Show when={station.hasToken() && station.updateCheck()?.update_available}>
+          <button
+            type="button"
+            class="btn btn-sm btn-mint"
+            onClick={() => station.setActiveView("flash")}
+            title="New AEGIS-LoRa OTA update available"
+          >
+            <IconDownload size={14} />
+            <span class="hide-md">Update {station.updateCheck()?.tag}</span>
+          </button>
+        </Show>
+
         <Show when={station.hasToken()}>
           <button
             type="button"

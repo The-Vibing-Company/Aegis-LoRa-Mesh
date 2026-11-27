@@ -78,6 +78,16 @@ from .uf2 import (
     elf_bytes_to_uf2,
     verify_uf2,
 )
+from .updater import (
+    DEFAULT_UPDATE_REPO,
+    UpdateError,
+    apply_ota_update,
+    check_for_update,
+    detect_install_info,
+    is_newer_version,
+    parse_semver,
+    parse_sha256sums,
+)
 from .vault_history import (
     EncryptedVaultHistory,
     EphemeralHistory,
@@ -159,4 +169,12 @@ __all__ = [
     "flash_bootsel_device",
     "list_bundled_images",
     "load_bundled_uf2",
+    "DEFAULT_UPDATE_REPO",
+    "UpdateError",
+    "apply_ota_update",
+    "check_for_update",
+    "detect_install_info",
+    "is_newer_version",
+    "parse_semver",
+    "parse_sha256sums",
 ]

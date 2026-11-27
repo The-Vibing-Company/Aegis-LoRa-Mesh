@@ -5,6 +5,8 @@ import {
   IconChat,
   IconClock,
   IconCpu,
+  IconDownload,
+  IconEdit,
   IconFlash,
   IconKey,
   IconLock,
@@ -21,11 +23,49 @@ export function HomeDashboard() {
   const station = useStation();
   const [rfBusy, setRfBusy] = createSignal(false);
   const [lockBusy, setLockBusy] = createSignal(false);
+  const [editingName, setEditingName] = createSignal(false);
+  const [nameDraft, setNameDraft] = createSignal("");
+  const [renameBusy, setRenameBusy] = createSignal(false);
 
   const board = () => station.activeBoard();
   const status = () => station.activeStatus();
   const unlocked = () => isBoardUnlocked(status());
   const dioOk = () => isDio0Ok(status());
+
+  const startRename = () => {
+    const cur = status()?.label || board()?.label || board()?.board_id || "";
+    setNameDraft(cur);
+    setEditingName(true);
+  };
+
+  const commitRename = async (e: Event) => {
+    e.preventDefault();
+    const bid = station.activeBoardId();
+    if (!bid) return;
+    setRenameBusy(true);
+    try {
+      await station.renameBoard(bid, nameDraft().trim());
+      setEditingName(false);
+    } catch (err) {
+      station.pushToast("error", "Rename failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setRenameBusy(false);
+    }
+  };
+
+  const resetBoardName = async () => {
+    const bid = station.activeBoardId();
+    if (!bid) return;
+    setRenameBusy(true);
+    try {
+      await station.renameBoard(bid, "");
+      setEditingName(false);
+    } catch (err) {
+      station.pushToast("error", "Reset failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setRenameBusy(false);
+    }
+  };
 
   const toggleRf = async () => {
     const bid = station.activeBoardId();
@@ -85,6 +125,15 @@ export function HomeDashboard() {
                 <h1 class="mui-hero-title">
                   {status()?.label || board()?.label || board()?.board_id}
                 </h1>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  onClick={startRename}
+                  title="Rename this board"
+                >
+                  <IconEdit size={12} />
+                  <span>Rename</span>
+                </button>
                 <span class={["pill", unlocked() ? "pill-mint" : "pill-amber"]}>
                   {unlocked() ? <IconUnlock size={12} /> : <IconLock size={12} />}
                   <span>
@@ -99,10 +148,46 @@ export function HomeDashboard() {
                   {dioOk() ? "SX1276 Ready" : `DIO0 Fault (${status()?.radio_stage || "?"})`}
                 </span>
               </div>
+              <Show when={editingName()}>
+                <form class="row-gap" style={{ "margin-top": "6px" }} onSubmit={(e) => void commitRename(e)}>
+                  <input
+                    type="text"
+                    class="input input-sm"
+                    style={{ "max-width": "240px" }}
+                    maxlength={32}
+                    placeholder="Custom board name (max 32 chars)"
+                    value={nameDraft()}
+                    onInput={(e) => setNameDraft(e.currentTarget.value)}
+                  />
+                  <button type="submit" class="btn btn-xs btn-mint" disabled={renameBusy()}>
+                    {renameBusy() ? "Saving..." : "Save"}
+                  </button>
+                  <Show when={board()?.firmware_label && board()?.label !== board()?.firmware_label}>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      disabled={renameBusy()}
+                      onClick={() => void resetBoardName()}
+                    >
+                      Reset ({board()?.firmware_label})
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    onClick={() => setEditingName(false)}
+                  >
+                    Cancel
+                  </button>
+                </form>
+              </Show>
               <div class="mui-hero-sub mono">
                 <span>ID: {board()?.board_id}</span>
                 <span>Port: {board()?.port}</span>
                 <span>FW: {status()?.image || "radio"} {status()?.firmware_version || ""}</span>
+                <Show when={station.updateStatus()?.version}>
+                  <span>App: v{station.updateStatus()?.version}</span>
+                </Show>
               </div>
             </div>
           </div>
@@ -147,6 +232,19 @@ export function HomeDashboard() {
                 <span>{lockBusy() ? "Locking..." : "Lock"}</span>
               </button>
             </Show>
+
+            <button
+              type="button"
+              class={["btn", station.updateCheck()?.update_available ? "btn-mint" : ""]}
+              onClick={() => station.setActiveView("flash")}
+            >
+              <IconDownload size={15} />
+              <span>
+                {station.updateCheck()?.update_available
+                  ? `Update ${station.updateCheck()?.tag}`
+                  : "OTA / Flash"}
+              </span>
+            </button>
           </div>
         </section>
 

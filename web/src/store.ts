@@ -24,6 +24,9 @@ import type {
   SseEvent,
   ThemeMode,
   ToastItem,
+  UpdateCheckResponse,
+  UpdateProgressStep,
+  UpdateStatusInfo,
 } from "./types.ts";
 
 export function normalizeMessageStatus(raw: unknown, direction: MessageDirection): string {
@@ -93,6 +96,7 @@ interface StoreData {
   images: FirmwareImage[];
   bootselDevices: BootselDevice[];
   flashSteps: FlashProgressStep[];
+  updateSteps: UpdateProgressStep[];
   toasts: ToastItem[];
 }
 
@@ -114,6 +118,10 @@ export function createStationStore() {
   const [busySyncAll, setBusySyncAll] = createSignal<boolean>(false);
   const [flashing, setFlashing] = createSignal<boolean>(false);
   const [mobileRailOpen, setMobileRailOpen] = createSignal<boolean>(false);
+  const [updateStatus, setUpdateStatus] = createSignal<UpdateStatusInfo | null>(null);
+  const [updateCheck, setUpdateCheck] = createSignal<UpdateCheckResponse | null>(null);
+  const [updateBusy, setUpdateBusy] = createSignal<boolean>(false);
+  const [updateError, setUpdateError] = createSignal<string>("");
 
   const [data, setData] = createStore<StoreData>({
     boards: [],
@@ -126,6 +134,7 @@ export function createStationStore() {
     images: [],
     bootselDevices: [],
     flashSteps: [],
+    updateSteps: [],
     toasts: [],
   });
 
@@ -293,6 +302,15 @@ export function createStationStore() {
     }
   };
 
+  const refreshUpdateStatus = async () => {
+    try {
+      const info = await api.updateStatus();
+      setUpdateStatus(info);
+    } catch {
+      // Ignore if unauthenticated or unsupported
+    }
+  };
+
   const refreshAll = async () => {
     try {
       const h = await api.health();
@@ -314,6 +332,7 @@ export function createStationStore() {
       await Promise.all([
         ...boards.map((b) => loadBoardDetails(b.board_id)),
         refreshFlashStatus(),
+        refreshUpdateStatus(),
       ]);
     } catch (err) {
       if (err instanceof ApiError && err.status !== 401) {
@@ -474,6 +493,105 @@ export function createStationStore() {
       pushToast("info", "Transcript cleared");
     } catch (err) {
       pushToast("error", "Could not clear transcript", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const renameBoard = async (boardId: string, name: string) => {
+    const res = await api.renameBoard(boardId, name);
+    setData((s) => {
+      const b = s.boards.find((item) => item.board_id === boardId);
+      if (b) {
+        b.label = res.label;
+        b.firmware_label = res.firmware_label;
+      }
+      if (s.statuses[boardId]) {
+        s.statuses[boardId].label = res.label;
+        s.statuses[boardId].firmware_label = res.firmware_label;
+      }
+    });
+    pushToast("success", "Board renamed", res.label || boardId);
+    return res;
+  };
+
+  const checkForUpdates = async (repo?: string) => {
+    setUpdateBusy(true);
+    setUpdateError("");
+    try {
+      const res = await api.checkUpdate(repo);
+      setUpdateCheck(res);
+      pushToast(
+        res.update_available ? "info" : "success",
+        res.update_available
+          ? `Update available: ${res.tag}`
+          : `AEGIS-LoRa v${res.current_version} is up to date`
+      );
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdateError(msg);
+      pushToast("error", "Update check failed", msg);
+      throw err;
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  const applyOtaUpdate = async (opts?: { repo?: string; force?: boolean; restart?: boolean }) => {
+    setUpdateBusy(true);
+    setUpdateError("");
+    setData((s) => {
+      s.updateSteps = [];
+    });
+    try {
+      const res = await api.applyUpdate({
+        repo: opts?.repo,
+        force: opts?.force,
+        restart: opts?.restart ?? true,
+      });
+      if (res.updated) {
+        pushToast(
+          "success",
+          `Installed ${res.tag}`,
+          res.restarting ? "Restarting local AEGIS daemon..." : "Restart AEGIS-LoRa to finish."
+        );
+        if (res.restarting) {
+          const tok = getToken();
+          const deadline = Date.now() + 15_000;
+          window.setTimeout(() => {
+            const pollRestart = async () => {
+              while (Date.now() < deadline) {
+                try {
+                  const h = await api.health();
+                  if (h.ok) {
+                    if (tok) {
+                      window.location.hash = `token=${encodeURIComponent(tok)}`;
+                    }
+                    window.location.reload();
+                    return;
+                  }
+                } catch {
+                  // Wait for re-exec
+                }
+                await new Promise((r) => window.setTimeout(r, 450));
+              }
+              setUpdateBusy(false);
+            };
+            void pollRestart();
+          }, 900);
+          return res;
+        }
+      } else {
+        pushToast("info", "Already up to date", `Version v${res.old_version}`);
+      }
+      await refreshUpdateStatus();
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdateError(msg);
+      pushToast("error", "OTA update failed", msg);
+      throw err;
+    } finally {
+      setUpdateBusy(false);
     }
   };
 
@@ -655,6 +773,38 @@ export function createStationStore() {
         break;
       }
 
+      case "board_renamed": {
+        const newLbl = typeof d.label === "string" ? d.label : "";
+        const fwLbl = typeof d.firmware_label === "string" ? d.firmware_label : undefined;
+        if (!ev.board_id) break;
+        setData((s) => {
+          const meta = s.boards.find((b) => b.board_id === ev.board_id);
+          if (meta) {
+            meta.label = newLbl;
+            if (fwLbl !== undefined) meta.firmware_label = fwLbl;
+          }
+          if (s.statuses[ev.board_id]) {
+            s.statuses[ev.board_id].label = newLbl;
+            if (fwLbl !== undefined) s.statuses[ev.board_id].firmware_label = fwLbl;
+          }
+        });
+        break;
+      }
+
+      case "update_progress": {
+        const stage = String(d.stage ?? "update");
+        const detail = String(d.detail ?? "");
+        setData((s) => {
+          s.updateSteps.push({
+            stage,
+            detail,
+            ts_ms: ev.ts_ms || Date.now(),
+          });
+          if (s.updateSteps.length > 20) s.updateSteps.shift();
+        });
+        break;
+      }
+
       case "bootsel_changed": {
         void refreshFlashStatus();
         break;
@@ -804,6 +954,14 @@ export function createStationStore() {
     syncAllClocks,
     sendMessage,
     clearTranscript,
+    renameBoard,
+    updateStatus,
+    updateCheck,
+    updateBusy,
+    updateError,
+    refreshUpdateStatus,
+    checkForUpdates,
+    applyOtaUpdate,
   };
 }
 

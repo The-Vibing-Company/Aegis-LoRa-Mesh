@@ -1,6 +1,9 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
 import { api } from "../api.ts";
+import { buildResponderQrFrames, chunkAegisRecord } from "../qr.ts";
 import { useStation } from "../store.ts";
+import { IconCheck, IconPair, IconQr } from "./Icons.tsx";
+import { QrDisplay, QrScanner } from "./QrWidgets.tsx";
 
 function downloadTextFile(filename: string, content: string) {
   const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -24,7 +27,7 @@ function SasSlab(props: { words: string[]; fingerprint: string; subtitle?: strin
             {props.subtitle || "Read these six words aloud in person or over a trusted voice channel."}
           </div>
         </div>
-        <span class="pill pill-pine">Verify match</span>
+        <span class="pill pill-mint">Verify match</span>
       </div>
 
       <div class="sas-grid">
@@ -47,7 +50,7 @@ export function PairingModal() {
   const station = useStation();
   const [tab, setTab] = createSignal<"offer" | "accept" | "local">("offer");
 
-  // Start offer tab
+  // Tab 1: Start QR Pair (Initiator)
   const [offerRecord, setOfferRecord] = createSignal("");
   const [peerResponseInput, setPeerResponseInput] = createSignal("");
   const [offerMyConfirmRecord, setOfferMyConfirmRecord] = createSignal("");
@@ -58,7 +61,7 @@ export function PairingModal() {
   const [offerContactId, setOfferContactId] = createSignal<number | null>(null);
   const [offerAlias, setOfferAlias] = createSignal("");
 
-  // Accept offer tab
+  // Tab 2: Scan & Accept QR (Responder)
   const [incomingOfferInput, setIncomingOfferInput] = createSignal("");
   const [acceptResponseRecord, setAcceptResponseRecord] = createSignal("");
   const [acceptMyConfirmRecord, setAcceptMyConfirmRecord] = createSignal("");
@@ -69,7 +72,7 @@ export function PairingModal() {
   const [acceptContactId, setAcceptContactId] = createSignal<number | null>(null);
   const [acceptAlias, setAcceptAlias] = createSignal("");
 
-  // Pair local boards tab
+  // Tab 3: Pair local USB boards
   const [boardA, setBoardA] = createSignal("");
   const [boardB, setBoardB] = createSignal("");
   const [aliasA, setAliasA] = createSignal("");
@@ -135,9 +138,9 @@ export function PairingModal() {
     }
   };
 
-  const importPeerResponse = async () => {
+  const importPeerResponse = async (explicitResponse?: string) => {
     const bid = station.activeBoardId();
-    const rec = peerResponseInput().trim();
+    const rec = (explicitResponse ?? peerResponseInput()).trim();
     if (!bid || !rec) return;
     setBusy(true);
     setError("");
@@ -174,9 +177,9 @@ export function PairingModal() {
     }
   };
 
-  const respondToOffer = async () => {
+  const respondToOffer = async (explicitOffer?: string) => {
     const bid = station.activeBoardId();
-    const rec = incomingOfferInput().trim();
+    const rec = (explicitOffer ?? incomingOfferInput()).trim();
     if (!bid || !rec) return;
     setBusy(true);
     setError("");
@@ -308,8 +311,9 @@ export function PairingModal() {
       >
         <div class="modal-panel">
           <div class="modal-header">
-            <h2 class="modal-title">
-              Pair contact ({station.activeStatus()?.label || station.activeBoardId()})
+            <h2 class="modal-title row-gap">
+              <IconPair size={18} />
+              <span>Pair Contact ({station.activeStatus()?.label || station.activeBoardId()})</span>
             </h2>
             <button
               type="button"
@@ -331,7 +335,7 @@ export function PairingModal() {
                 setError("");
               }}
             >
-              Start offer
+              Start QR Pair
             </button>
             <button
               type="button"
@@ -343,7 +347,7 @@ export function PairingModal() {
                 setError("");
               }}
             >
-              Accept offer
+              Scan &amp; Accept QR
             </button>
             <button
               type="button"
@@ -355,7 +359,7 @@ export function PairingModal() {
                 setError("");
               }}
             >
-              Pair local boards
+              Pair Local USB
             </button>
           </div>
 
@@ -363,9 +367,7 @@ export function PairingModal() {
             <Show when={station.activeStatus()?.rf_enabled}>
               <div class="warning-box">
                 <div class="row-between">
-                  <span>
-                    RF must be temporarily disabled on the active board while pairing.
-                  </span>
+                  <span>RF must be temporarily disabled on the active board while pairing.</span>
                   <button
                     type="button"
                     class="btn btn-xs btn-amber"
@@ -382,11 +384,11 @@ export function PairingModal() {
               <div class="danger-box">{error()}</div>
             </Show>
 
-            {/* Tab 1: Start offer */}
+            {/* Tab 1: Initiator (Side A) */}
             <Show when={tab() === "offer"}>
               <div class="well-box" style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
                 <div class="row-between">
-                  <span style={{ "font-weight": "600" }}>Step 1: Generate pairing offer</span>
+                  <span style={{ "font-weight": "600" }}>Step 1: Show your Offer QR to peer</span>
                   <div class="row-gap">
                     <button
                       type="button"
@@ -394,7 +396,8 @@ export function PairingModal() {
                       disabled={busy()}
                       onClick={() => void startOffer()}
                     >
-                      Generate offer
+                      <IconQr size={14} />
+                      <span>{offerRecord() ? "Regenerate Offer" : "Generate Offer QR"}</span>
                     </button>
                     <button
                       type="button"
@@ -408,66 +411,93 @@ export function PairingModal() {
                 </div>
 
                 <Show when={offerRecord()}>
-                  <textarea
-                    class="textarea mono"
-                    readonly
-                    rows={3}
-                    value={offerRecord()}
+                  <QrDisplay
+                    frames={chunkAegisRecord(offerRecord(), 440)}
+                    staticPayload={offerRecord()}
+                    title="Initiator Offer QR"
+                    subtitle="Peer opens 'Scan & Accept QR' and scans this code (4 frames for fast camera lock)."
+                    filename="aegis-offer-qr"
                   />
-                  <div class="row-gap">
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      onClick={() => void copyRecord(offerRecord(), "Offer")}
-                    >
-                      Copy AEGIS1 offer
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      onClick={() => downloadTextFile("aegis-offer.aegis", offerRecord() + "\n")}
-                    >
-                      Download offer.aegis
-                    </button>
-                  </div>
+
+                  <details class="qr-details">
+                    <summary>Manual AEGIS1 text / .aegis file fallback</summary>
+                    <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+                      <textarea class="textarea mono" readonly rows={3} value={offerRecord()} />
+                      <div class="row-gap">
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() => void copyRecord(offerRecord(), "Offer")}
+                        >
+                          Copy AEGIS1 offer
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() => downloadTextFile("aegis-offer.aegis", offerRecord() + "\n")}
+                        >
+                          Download offer.aegis
+                        </button>
+                      </div>
+                    </div>
+                  </details>
                 </Show>
               </div>
 
               <div class="well-box" style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
-                <div class="row-between">
-                  <span style={{ "font-weight": "600" }}>Step 2: Import peer response</span>
-                  <label class="btn btn-xs" style={{ cursor: "pointer" }}>
-                    Upload .aegis file
-                    <input
-                      type="file"
-                      accept=".aegis,.txt,text/plain"
-                      style={{ display: "none" }}
-                      onChange={(e) => {
-                        const file = e.currentTarget.files?.[0];
-                        if (file) readAegisFile(file, setPeerResponseInput);
-                      }}
-                    />
-                  </label>
-                </div>
-
-                <textarea
-                  class="textarea mono"
-                  rows={3}
-                  placeholder="Paste AEGIS1:... response record from peer"
-                  value={peerResponseInput()}
-                  onInput={(e) => setPeerResponseInput(e.currentTarget.value)}
+                <span style={{ "font-weight": "600" }}>Step 2: Scan peer&apos;s Response QR</span>
+                <QrScanner
+                  expectMain={true}
+                  expectConfirm={false}
+                  buttonLabel="Scan Response QR"
+                  onComplete={(res) => {
+                    if (res.mainRecord) {
+                      setPeerResponseInput(res.mainRecord);
+                      if (res.confirmRecord) {
+                        setOfferPeerConfirmInput(res.confirmRecord);
+                      }
+                      void importPeerResponse(res.mainRecord);
+                    }
+                  }}
                 />
 
-                <div>
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    disabled={busy() || !peerResponseInput().trim()}
-                    onClick={() => void importPeerResponse()}
-                  >
-                    Import response &amp; compute SAS
-                  </button>
-                </div>
+                <details class="qr-details">
+                  <summary>Paste / upload .aegis response file manually</summary>
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+                    <div class="row-between">
+                      <span class="field-label">Peer response record</span>
+                      <label class="btn btn-xs" style={{ cursor: "pointer" }}>
+                        Upload .aegis
+                        <input
+                          type="file"
+                          accept=".aegis,.txt,text/plain"
+                          style={{ display: "none" }}
+                          onChange={(e) => {
+                            const file = e.currentTarget.files?.[0];
+                            if (file) readAegisFile(file, setPeerResponseInput);
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <textarea
+                      class="textarea mono"
+                      rows={3}
+                      placeholder="Paste AEGIS1:... response record from peer"
+                      value={peerResponseInput()}
+                      onInput={(e) => setPeerResponseInput(e.currentTarget.value)}
+                    />
+                    <div>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-mint"
+                        disabled={busy() || !peerResponseInput().trim()}
+                        onClick={() => void importPeerResponse()}
+                      >
+                        Import response &amp; compute SAS
+                      </button>
+                    </div>
+                  </div>
+                </details>
               </div>
 
               <Show when={offerSasWords().length > 0}>
@@ -475,58 +505,73 @@ export function PairingModal() {
 
                 <div class="well-box" style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
                   <div style={{ "font-weight": "600" }}>
-                    Step 3: Share your confirm record &amp; paste peer&apos;s confirm record
-                  </div>
-                  <div style={{ "font-size": "12px", color: "var(--muted)" }}>
-                    Send your confirm record below to your peer so they can finalize pairing on their board.
-                  </div>
-                  <textarea
-                    class="textarea mono"
-                    readonly
-                    rows={2}
-                    value={offerMyConfirmRecord()}
-                  />
-                  <div class="row-gap">
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      onClick={() => void copyRecord(offerMyConfirmRecord(), "Confirm record")}
-                    >
-                      Copy your confirm record
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      onClick={() =>
-                        downloadTextFile("aegis-confirm.aegis", offerMyConfirmRecord() + "\n")
-                      }
-                    >
-                      Download confirm.aegis
-                    </button>
+                    Step 3: Show your Confirm QR &amp; finish pairing
                   </div>
 
-                  <div class="row-between" style={{ "margin-top": "4px" }}>
-                    <span class="field-label">Peer&apos;s confirm record</span>
-                    <label class="btn btn-xs" style={{ cursor: "pointer" }}>
-                      Upload confirm .aegis
-                      <input
-                        type="file"
-                        accept=".aegis,.txt,text/plain"
-                        style={{ display: "none" }}
-                        onChange={(e) => {
-                          const file = e.currentTarget.files?.[0];
-                          if (file) readAegisFile(file, setOfferPeerConfirmInput);
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <textarea
-                    class="textarea mono"
-                    rows={2}
-                    placeholder="Paste peer AEGIS1:... confirm record"
-                    value={offerPeerConfirmInput()}
-                    onInput={(e) => setOfferPeerConfirmInput(e.currentTarget.value)}
+                  <QrDisplay
+                    frames={[offerMyConfirmRecord()]}
+                    title="Your Confirm QR (97 chars)"
+                    subtitle="Peer scans this single QR in Step 3 of 'Scan & Accept QR' to complete their side."
+                    filename="aegis-confirm-qr"
+                    size={220}
                   />
+
+                  <Show
+                    when={offerPeerConfirmInput().trim()}
+                    fallback={
+                      <>
+                        <div style={{ "font-size": "12px", color: "var(--muted)" }}>
+                          Scan peer&apos;s confirm QR (or upload confirm image/file):
+                        </div>
+                        <QrScanner
+                          expectMain={false}
+                          expectConfirm={true}
+                          buttonLabel="Scan Peer Confirm QR"
+                          onComplete={(res) => {
+                            if (res.confirmRecord) {
+                              setOfferPeerConfirmInput(res.confirmRecord);
+                            }
+                          }}
+                        />
+                      </>
+                    }
+                  >
+                    <div class="success-box row-gap">
+                      <IconCheck size={14} />
+                      <span>Peer confirm record captured cleanly from their QR response.</span>
+                    </div>
+                  </Show>
+
+                  <details class="qr-details">
+                    <summary>Manual confirm text / .aegis fallback</summary>
+                    <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+                      <div class="row-gap">
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() => void copyRecord(offerMyConfirmRecord(), "Confirm record")}
+                        >
+                          Copy your confirm
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() =>
+                            downloadTextFile("aegis-confirm.aegis", offerMyConfirmRecord() + "\n")
+                          }
+                        >
+                          Download confirm.aegis
+                        </button>
+                      </div>
+                      <textarea
+                        class="textarea mono"
+                        rows={2}
+                        placeholder="Paste peer AEGIS1:... confirm record"
+                        value={offerPeerConfirmInput()}
+                        onInput={(e) => setOfferPeerConfirmInput(e.currentTarget.value)}
+                      />
+                    </div>
+                  </details>
 
                   <div class="row-gap">
                     <label class="field" style={{ flex: "1" }}>
@@ -551,11 +596,11 @@ export function PairingModal() {
 
                   <div class="row-between">
                     <span style={{ "font-size": "12px", color: "var(--muted)" }}>
-                      Verify the 6-word SAS matches your peer before confirming.
+                      Verify the 6-word SAS matches aloud first.
                     </span>
                     <button
                       type="button"
-                      class="btn btn-pine"
+                      class="btn btn-mint"
                       disabled={busy() || !offerPeerConfirmInput().trim()}
                       onClick={() => void confirmInitiator()}
                     >
@@ -565,50 +610,18 @@ export function PairingModal() {
 
                   <Show when={offerContactId() !== null}>
                     <div class="success-box">
-                      Saved as contact #{offerContactId()}. Share your confirm record above with your
-                      peer if they have not confirmed yet.
+                      Saved as contact #{offerContactId()}. Keep your Confirm QR open until peer scans it.
                     </div>
                   </Show>
                 </div>
               </Show>
             </Show>
 
-            {/* Tab 2: Accept offer */}
+            {/* Tab 2: Responder (Side B) */}
             <Show when={tab() === "accept"}>
               <div class="well-box" style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
                 <div class="row-between">
-                  <span style={{ "font-weight": "600" }}>Step 1: Paste or upload peer offer</span>
-                  <label class="btn btn-xs" style={{ cursor: "pointer" }}>
-                    Upload .aegis file
-                    <input
-                      type="file"
-                      accept=".aegis,.txt,text/plain"
-                      style={{ display: "none" }}
-                      onChange={(e) => {
-                        const file = e.currentTarget.files?.[0];
-                        if (file) readAegisFile(file, setIncomingOfferInput);
-                      }}
-                    />
-                  </label>
-                </div>
-
-                <textarea
-                  class="textarea mono"
-                  rows={3}
-                  placeholder="Paste AEGIS1:... offer record"
-                  value={incomingOfferInput()}
-                  onInput={(e) => setIncomingOfferInput(e.currentTarget.value)}
-                />
-
-                <div class="row-gap">
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    disabled={busy() || !incomingOfferInput().trim()}
-                    onClick={() => void respondToOffer()}
-                  >
-                    Respond &amp; compute SAS
-                  </button>
+                  <span style={{ "font-weight": "600" }}>Step 1: Scan initiator&apos;s Offer QR</span>
                   <button
                     type="button"
                     class="btn btn-sm"
@@ -618,96 +631,171 @@ export function PairingModal() {
                     Abort
                   </button>
                 </div>
+
+                <QrScanner
+                  expectMain={true}
+                  expectConfirm={false}
+                  buttonLabel="Scan Offer QR"
+                  onComplete={(res) => {
+                    if (res.mainRecord) {
+                      setIncomingOfferInput(res.mainRecord);
+                      void respondToOffer(res.mainRecord);
+                    }
+                  }}
+                />
+
+                <details class="qr-details">
+                  <summary>Paste / upload .aegis offer file manually</summary>
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+                    <div class="row-between">
+                      <span class="field-label">Offer record</span>
+                      <label class="btn btn-xs" style={{ cursor: "pointer" }}>
+                        Upload .aegis
+                        <input
+                          type="file"
+                          accept=".aegis,.txt,text/plain"
+                          style={{ display: "none" }}
+                          onChange={(e) => {
+                            const file = e.currentTarget.files?.[0];
+                            if (file) readAegisFile(file, setIncomingOfferInput);
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <textarea
+                      class="textarea mono"
+                      rows={3}
+                      placeholder="Paste AEGIS1:... offer record"
+                      value={incomingOfferInput()}
+                      onInput={(e) => setIncomingOfferInput(e.currentTarget.value)}
+                    />
+                    <div>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-mint"
+                        disabled={busy() || !incomingOfferInput().trim()}
+                        onClick={() => void respondToOffer()}
+                      >
+                        Respond &amp; compute SAS
+                      </button>
+                    </div>
+                  </div>
+                </details>
               </div>
 
               <Show when={acceptResponseRecord()}>
-                <div class="well-box" style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-                  <div style={{ "font-weight": "600" }}>
-                    Step 2: Send response &amp; your confirm record to initiator
-                  </div>
-                  <span class="field-label">Your response record</span>
-                  <textarea
-                    class="textarea mono"
-                    readonly
-                    rows={3}
-                    value={acceptResponseRecord()}
-                  />
-                  <div class="row-gap">
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      onClick={() => void copyRecord(acceptResponseRecord(), "Response")}
-                    >
-                      Copy AEGIS1 response
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      onClick={() =>
-                        downloadTextFile("aegis-response.aegis", acceptResponseRecord() + "\n")
-                      }
-                    >
-                      Download response.aegis
-                    </button>
-                  </div>
-                  <Show when={acceptMyConfirmRecord()}>
-                    <span class="field-label">Your confirm record</span>
-                    <textarea
-                      class="textarea mono"
-                      readonly
-                      rows={2}
-                      value={acceptMyConfirmRecord()}
-                    />
-                    <div class="row-gap">
-                      <button
-                        type="button"
-                        class="btn btn-xs"
-                        onClick={() => void copyRecord(acceptMyConfirmRecord(), "Confirm record")}
-                      >
-                        Copy your confirm record
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-xs"
-                        onClick={() =>
-                          downloadTextFile("aegis-confirm.aegis", acceptMyConfirmRecord() + "\n")
-                        }
-                      >
-                        Download confirm.aegis
-                      </button>
-                    </div>
-                  </Show>
-                </div>
-              </Show>
-
-              <Show when={acceptSasWords().length > 0}>
                 <SasSlab words={acceptSasWords()} fingerprint={acceptFp()} />
 
                 <div class="well-box" style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
-                  <div class="row-between">
-                    <span style={{ "font-weight": "600" }}>
-                      Step 3: Paste initiator&apos;s confirm record &amp; verify SAS
-                    </span>
-                    <label class="btn btn-xs" style={{ cursor: "pointer" }}>
-                      Load confirm.aegis
-                      <input
-                        type="file"
-                        accept=".aegis,.txt,text/plain"
-                        style={{ display: "none" }}
-                        onChange={(e) => {
-                          const file = e.currentTarget.files?.[0];
-                          if (file) readAegisFile(file, setAcceptPeerConfirmInput);
-                        }}
-                      />
-                    </label>
+                  <div style={{ "font-weight": "600" }}>
+                    Step 2: Show your Response + Confirm QR to initiator
                   </div>
-                  <textarea
-                    class="textarea mono"
-                    rows={2}
-                    placeholder="Paste initiator AEGIS1:... confirm record"
-                    value={acceptPeerConfirmInput()}
-                    onInput={(e) => setAcceptPeerConfirmInput(e.currentTarget.value)}
+
+                  <QrDisplay
+                    frames={buildResponderQrFrames(acceptResponseRecord(), acceptMyConfirmRecord())}
+                    staticPayload={acceptResponseRecord()}
+                    title="Responder QR Stream (Response + Confirm)"
+                    subtitle="Initiator scans this in Step 2 to capture both your ML-KEM response and confirm MAC."
+                    filename="aegis-response-qr"
                   />
+
+                  <details class="qr-details">
+                    <summary>Manual response &amp; confirm text / .aegis download</summary>
+                    <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+                      <span class="field-label">Your response record</span>
+                      <textarea class="textarea mono" readonly rows={2} value={acceptResponseRecord()} />
+                      <div class="row-gap">
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() => void copyRecord(acceptResponseRecord(), "Response")}
+                        >
+                          Copy response
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() =>
+                            downloadTextFile("aegis-response.aegis", acceptResponseRecord() + "\n")
+                          }
+                        >
+                          Download response.aegis
+                        </button>
+                      </div>
+                      <span class="field-label">Your confirm record</span>
+                      <textarea class="textarea mono" readonly rows={2} value={acceptMyConfirmRecord()} />
+                      <div class="row-gap">
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() => void copyRecord(acceptMyConfirmRecord(), "Confirm record")}
+                        >
+                          Copy confirm
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          onClick={() =>
+                            downloadTextFile("aegis-confirm.aegis", acceptMyConfirmRecord() + "\n")
+                          }
+                        >
+                          Download confirm.aegis
+                        </button>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+
+                <div class="well-box" style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
+                  <div style={{ "font-weight": "600" }}>
+                    Step 3: Scan initiator&apos;s Confirm QR &amp; finalize
+                  </div>
+
+                  <QrScanner
+                    expectMain={false}
+                    expectConfirm={true}
+                    buttonLabel="Scan Initiator Confirm QR"
+                    onComplete={(res) => {
+                      if (res.confirmRecord) {
+                        setAcceptPeerConfirmInput(res.confirmRecord);
+                      }
+                    }}
+                  />
+
+                  <Show when={acceptPeerConfirmInput().trim()}>
+                    <div class="success-box row-gap">
+                      <IconCheck size={14} />
+                      <span>Initiator confirm QR captured.</span>
+                    </div>
+                  </Show>
+
+                  <details class="qr-details">
+                    <summary>Paste / upload initiator confirm manually</summary>
+                    <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+                      <div class="row-between">
+                        <span class="field-label">Initiator confirm record</span>
+                        <label class="btn btn-xs" style={{ cursor: "pointer" }}>
+                          Load confirm.aegis
+                          <input
+                            type="file"
+                            accept=".aegis,.txt,text/plain"
+                            style={{ display: "none" }}
+                            onChange={(e) => {
+                              const file = e.currentTarget.files?.[0];
+                              if (file) readAegisFile(file, setAcceptPeerConfirmInput);
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <textarea
+                        class="textarea mono"
+                        rows={2}
+                        placeholder="Paste initiator AEGIS1:... confirm record"
+                        value={acceptPeerConfirmInput()}
+                        onInput={(e) => setAcceptPeerConfirmInput(e.currentTarget.value)}
+                      />
+                    </div>
+                  </details>
 
                   <div class="row-gap">
                     <label class="field" style={{ flex: "1" }}>
@@ -732,11 +820,11 @@ export function PairingModal() {
 
                   <div class="row-between">
                     <span style={{ "font-size": "12px", color: "var(--muted)" }}>
-                      Verify the 6-word SAS matches your peer before confirming.
+                      Verify the 6-word SAS matches aloud first.
                     </span>
                     <button
                       type="button"
-                      class="btn btn-pine"
+                      class="btn btn-mint"
                       disabled={busy() || !acceptPeerConfirmInput().trim()}
                       onClick={() => void confirmResponder()}
                     >
@@ -753,7 +841,7 @@ export function PairingModal() {
               </Show>
             </Show>
 
-            {/* Tab 3: Pair local boards */}
+            {/* Tab 3: Pair local USB boards */}
             <Show when={tab() === "local"}>
               <Show
                 when={station.unlockedBoards().length >= 2}

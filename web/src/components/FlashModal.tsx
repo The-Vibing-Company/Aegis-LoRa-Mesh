@@ -327,11 +327,174 @@ export function FlashPanel(props: { embedded?: boolean }) {
   );
 }
 
+export function OtaUpdatePanel() {
+  const station = useStation();
+  const [repoInput, setRepoInput] = createSignal("");
+  const [editRepo, setEditRepo] = createSignal(false);
+
+  const statusInfo = () => station.updateStatus();
+  const chk = () => station.updateCheck();
+  const activeRepo = () =>
+    repoInput().trim() || statusInfo()?.default_repo || "fedoragobrowse-design/AEGIS-LoRa";
+
+  return (
+    <div style={{ display: "flex", "flex-direction": "column", gap: "12px" }}>
+      <div class="row-between">
+        <div>
+          <div style={{ "font-weight": "600" }}>App &amp; CLI OTA Updates</div>
+          <div class="card-subtitle">
+            On-demand GitHub Releases check verified strictly by <span class="mono">SHA256SUMS.txt</span> before install.
+          </div>
+        </div>
+        <span class="pill pill-mint mono">
+          v{statusInfo()?.version || station.health()?.app_version || "0.1.0"}
+        </span>
+      </div>
+
+      <div class="well-box" style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+        <div class="row-between" style={{ "font-size": "12px" }}>
+          <span class="field-label">Install mode</span>
+          <span class="pill mono">{statusInfo()?.install_kind || "detecting..."}</span>
+        </div>
+        <div style={{ "font-size": "12px", color: "var(--muted)" }} class="mono">
+          {statusInfo()?.executable_path || "..."}
+        </div>
+        <div class="row-between" style={{ "font-size": "12px" }}>
+          <span class="mono" style={{ color: "var(--muted)" }}>
+            Repo: {activeRepo()}
+          </span>
+          <button
+            type="button"
+            class="btn btn-xs"
+            onClick={() => {
+              if (!repoInput()) setRepoInput(activeRepo());
+              setEditRepo((v) => !v);
+            }}
+          >
+            {editRepo() ? "Done" : "Change Repo"}
+          </button>
+        </div>
+        <Show when={editRepo()}>
+          <input
+            type="text"
+            class="input input-sm mono"
+            placeholder="owner/AEGIS-LoRa"
+            value={repoInput()}
+            onInput={(e) => setRepoInput(e.currentTarget.value)}
+          />
+        </Show>
+        <Show when={statusInfo()?.update_hint}>
+          <div style={{ "font-size": "12px", color: "var(--muted)" }}>
+            {statusInfo()?.update_hint}
+          </div>
+        </Show>
+      </div>
+
+      <div class="row-gap">
+        <button
+          type="button"
+          class="btn"
+          disabled={station.updateBusy()}
+          onClick={() => void station.checkForUpdates(repoInput().trim() || undefined)}
+        >
+          {station.updateBusy() ? "Checking..." : "Check for Updates"}
+        </button>
+
+        <Show when={chk()?.update_available && chk()?.can_self_update}>
+          <button
+            type="button"
+            class="btn btn-mint"
+            disabled={station.updateBusy()}
+            onClick={() =>
+              void station.applyOtaUpdate({
+                repo: repoInput().trim() || undefined,
+                restart: true,
+              })
+            }
+          >
+            {station.updateBusy()
+              ? "Installing OTA..."
+              : `Download & Install ${chk()?.tag}`}
+          </button>
+        </Show>
+      </div>
+
+      <Show when={chk()}>
+        {(res) => (
+          <div class={res().update_available ? "well-box" : "success-box"} style={{ display: "flex", "flex-direction": "column", gap: "6px", "font-size": "12px" }}>
+            <div class="row-between">
+              <strong>
+                {res().update_available
+                  ? `Update Available: v${res().current_version} -> ${res().tag}`
+                  : `Up to date: v${res().current_version} (latest ${res().tag})`}
+              </strong>
+              <span class="pill pill-mint">SHA-256 Verified</span>
+            </div>
+            <Show when={res().asset_name}>
+              <div class="mono" style={{ color: "var(--muted)" }}>
+                Asset: {res().asset_name}
+                {res().asset_size ? ` (${Math.round((res().asset_size ?? 0) / 1024)} KB)` : ""}
+              </div>
+            </Show>
+            <Show when={res().release_notes}>
+              <pre class="mono" style={{ margin: "4px 0 0", "white-space": "pre-wrap", "font-size": "11px", color: "var(--muted)" }}>
+                {res().release_notes}
+              </pre>
+            </Show>
+            <Show when={res().update_available && !res().can_self_update}>
+              <div class="warning-box">
+                <span>{res().update_hint}</span>
+                <Show when={res().deb_name}>
+                  <span class="mono">Latest .deb: {res().deb_name}</span>
+                </Show>
+                <span class="mono">Release: {res().release_url}</span>
+              </div>
+            </Show>
+          </div>
+        )}
+      </Show>
+
+      <Show when={station.data.updateSteps.length > 0}>
+        <div class="progress-list">
+          <For each={station.data.updateSteps}>
+            {(step) => (
+              <div class="progress-row">
+                <div class="row-gap">
+                  <span
+                    class={[
+                      "pill",
+                      step.stage === "done"
+                        ? "pill-mint"
+                        : step.stage === "error"
+                          ? "pill-crimson"
+                          : "pill-cobalt",
+                    ]}
+                  >
+                    {step.stage}
+                  </span>
+                  <span>{step.detail}</span>
+                </div>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+
+      <Show when={station.updateError()}>
+        <div class="danger-box">{station.updateError()}</div>
+      </Show>
+    </div>
+  );
+}
+
 export function FlashView() {
   return (
     <div class="mui-page">
       <div class="mui-card">
         <FlashPanel embedded={true} />
+      </div>
+      <div class="mui-card">
+        <OtaUpdatePanel />
       </div>
     </div>
   );

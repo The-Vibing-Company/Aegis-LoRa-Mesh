@@ -27,11 +27,13 @@ from .api import (
 )
 from .pairing import (
     PairingFormatError,
+    chunk_aegis_string,
     decode_aegis1_record,
     export_aegis_file,
     format_sas_banner,
     import_aegis_file,
 )
+from .qr_term import render_qr_terminal
 from .tui import ANTENNA_POWER_WARNING, validate_tx_power
 
 try:
@@ -177,6 +179,7 @@ class ChatCliController:
         "AEGIS-LoRa Chat Commands:",
         "  <text>                                  Send encrypted message to active peer",
         "  /board [<id|index|label>]               List or switch active board",
+        "  /rename <name|--reset>                  Rename active board (persistent host display name)",
         "  /rescan                                 Rescan USB boards & BOOTSEL devices",
         "  /status                                 Show full active board status",
         "  /provision <label> [relay-locked]       Provision vault (hidden PIN + optional Duress PIN)",
@@ -188,10 +191,11 @@ class ChatCliController:
         "  /alias <cid> <nickname>                 Set contact alias",
         "  /block <cid> | /unblock <cid>           Block or unblock a contact",
         "  /delete-contact <cid>                   Delete a paired contact",
-        "  /pair offer [--out <file>]              Create AEGIS1 pairing offer",
-        "  /pair respond <AEGIS1:|path>            Respond to peer offer & show 6-word SAS",
-        "  /pair import <AEGIS1:|path>             Import peer response & show 6-word SAS",
+        "  /pair offer [--qr] [--out <file>]       Create AEGIS1 offer (optionally render terminal QR)",
+        "  /pair respond <AEGIS1:|path> [--qr]     Respond to peer offer, show QR & 6-word SAS",
+        "  /pair import <AEGIS1:|path> [--qr]      Import peer response, show confirm QR & SAS",
         "  /pair confirm <AEGIS1:|path> [replace]  Confirm pairing & show 6-word SAS",
+        "  /pair qr <AEGIS1:|path>                 Render terminal QR code(s) for an AEGIS1 record",
         "  /pair local <other_board> [replace]     Pair two local USB boards & show SAS",
         "  /pair-abort                             Abort in-progress pairing session",
         "  /rf [on|off]                            Enable/disable LoRa radio TX/RX",
@@ -204,6 +208,8 @@ class ChatCliController:
         "  /time-sync [all]                        Sync UTC clock on active or all boards",
         "  /flash [radio|bench] [--upgrade all|<board>] [--dry-run]",
         "                                          Flash BOOTSEL/connected RP2350 boards",
+        "  /update [check|apply|status] [--repo owner/repo]",
+        "                                          Check or install SHA-256 verified OTA app updates",
         "  /bootsel | /reboot                      Reboot active board to BOOTSEL or normal",
         "  /clear                                  Clear current transcript pane",
         "  /help | /quit                           Show help or exit",
@@ -803,6 +809,8 @@ class ChatCliController:
             return self._cmd_rescan()
         if cmd == "/board":
             return self._cmd_board(args)
+        if cmd == "/rename":
+            return self._cmd_rename(args)
         if cmd == "/status":
             return self._cmd_status()
         if cmd == "/provision":
@@ -847,6 +855,8 @@ class ChatCliController:
             return self._cmd_time_sync(args)
         if cmd == "/flash":
             return self._cmd_flash(args)
+        if cmd == "/update":
+            return self._cmd_update(args)
         if cmd == "/bootsel":
             return self._cmd_reboot(bootsel=True)
         if cmd == "/reboot":
@@ -920,6 +930,8 @@ class ChatCliController:
             return self._add_notice("\n".join(lines)).text
 
         target = args[0]
+        if target.lower() == "rename":
+            return self._cmd_rename(args[1:])
         with self._lock:
             bid = self._resolve_board_id_locked(target)
         if bid is None:
@@ -930,6 +942,32 @@ class ChatCliController:
             self.status = dict(self.board_statuses.get(bid, {}))
         self.refresh_active_board_data()
         return self._add_notice(f"Switched active board to {self.board_display_name(bid)} ({bid}).", board_id=bid).text
+
+    def _cmd_rename(self, args: list[str]) -> str:
+        bid = self._require_board()
+        if not bid:
+            return "No active board"
+        if not args:
+            return self._add_notice("Usage: /rename <new_name> | /rename --reset", board_id=bid).text
+        new_name = "" if args == ["--reset"] else " ".join(args).strip()
+        try:
+            res = self._api_call("PATCH", f"/v1/boards/{bid}/name", {"name": new_name})
+        except Exception as exc:
+            return self._add_notice(f"Rename failed: {exc}", board_id=bid).text
+        eff_label = str(res.get("label") or new_name or bid)
+        with self._lock:
+            for b in self.boards:
+                if b.get("board_id") == bid:
+                    b["label"] = eff_label
+            st = dict(self.board_statuses.get(bid, {}))
+            st["label"] = eff_label
+            if "firmware_label" in res:
+                st["firmware_label"] = res["firmware_label"]
+            self.board_statuses[bid] = st
+            if bid == self.active_board_id:
+                self.status = dict(st)
+        self._notify()
+        return self._add_notice(f"Renamed board {bid} to {eff_label!r}.", board_id=bid).text
 
     def _cmd_status(self) -> str:
         bid = self._require_board()
@@ -1213,34 +1251,73 @@ class ChatCliController:
             self.last_sas_banner = banner
         return banner
 
+    def _format_record_qrs(self, rec: str, title: str) -> list[str]:
+        cleaned = rec.strip()
+        if not cleaned.startswith("AEGIS1:"):
+            return []
+        if len(cleaned) <= 480:
+            frames = [cleaned]
+        else:
+            frames = chunk_aegis_string(cleaned, max_chunk_chars=440)
+        lines: list[str] = []
+        total = len(frames)
+        for idx, frame in enumerate(frames, start=1):
+            label = f"{title} QR" if total == 1 else f"{title} QR [{idx}/{total}]"
+            lines.append(label)
+            lines.append(render_qr_terminal(frame))
+        return lines
+
     def _cmd_pair(self, args: list[str]) -> str:
-        bid = self._require_board()
-        if not bid:
-            return "No active board"
         if not args:
+            bid = self._require_board()
+            if not bid:
+                return "No active board"
             return self._add_notice(
-                "Usage: /pair offer | respond <rec|path> | import <rec|path> | confirm <rec|path> [replace] | local <board> [replace]",
+                "Usage: /pair offer [--qr] | respond <rec|path> [--qr] | import <rec|path> [--qr] | confirm <rec|path> [replace] | qr <rec|path> | local <board> [replace]",
                 board_id=bid,
             ).text
 
         sub = args[0].lower()
         rest = args[1:]
 
+        if sub == "qr":
+            if not rest:
+                return self._add_notice("Usage: /pair qr <AEGIS1:|path>").text
+            try:
+                record = self._load_pairing_record(rest[0])
+                qr_lines = self._format_record_qrs(record, "AEGIS1 Pairing")
+            except (OSError, PairingFormatError, Exception) as exc:
+                return self._add_notice(f"QR encode failed: {exc}").text
+            return self._add_notice("\n".join(qr_lines)).text
+
+        bid = self._require_board()
+        if not bid:
+            return "No active board"
+
         if sub == "abort":
             return self._cmd_pair_abort()
 
         if sub == "offer":
             out_path: str | None = None
-            if len(rest) == 2 and rest[0] == "--out":
-                out_path = rest[1]
-            elif rest:
-                return self._add_notice("Usage: /pair offer [--out <path>]", board_id=bid).text
+            show_qr = False
+            i = 0
+            while i < len(rest):
+                if rest[i] == "--qr":
+                    show_qr = True
+                elif rest[i] == "--out" and i + 1 < len(rest):
+                    out_path = rest[i + 1]
+                    i += 1
+                else:
+                    return self._add_notice("Usage: /pair offer [--qr] [--out <path>]", board_id=bid).text
+                i += 1
             try:
                 res = _unwrap_result(self.client.pair_offer(bid))
             except Exception as exc:
                 return self._add_notice(f"Pair offer failed: {exc}", board_id=bid).text
             rec = res.get("record") or res.get("offer") or res.get("aegis") or ""
             lines = [f"Pairing Offer ({self.board_display_name(bid)}):", str(rec)]
+            if show_qr and isinstance(rec, str):
+                lines.extend(self._format_record_qrs(rec, "Pairing Offer"))
             if out_path and isinstance(rec, str) and rec.startswith("AEGIS1:"):
                 saved = export_aegis_file(out_path, rec)
                 lines.append(f"Saved offer to {saved}")
@@ -1248,10 +1325,17 @@ class ChatCliController:
 
         if sub == "respond":
             if not rest:
-                return self._add_notice("Usage: /pair respond <AEGIS1:|path> [--out <path>]", board_id=bid).text
+                return self._add_notice("Usage: /pair respond <AEGIS1:|path> [--qr] [--out <path>]", board_id=bid).text
             out_path = None
-            if len(rest) == 3 and rest[1] == "--out":
-                out_path = rest[2]
+            show_qr = False
+            i = 1
+            while i < len(rest):
+                if rest[i] == "--qr":
+                    show_qr = True
+                elif rest[i] == "--out" and i + 1 < len(rest):
+                    out_path = rest[i + 1]
+                    i += 1
+                i += 1
             try:
                 record = self._load_pairing_record(rest[0])
                 res = _unwrap_result(self.client.pair_respond(bid, record))
@@ -1263,6 +1347,10 @@ class ChatCliController:
             if conf_rec:
                 parts_out.append("Pairing Confirm (share with peer once verified):")
                 parts_out.append(str(conf_rec))
+            if show_qr and isinstance(resp_rec, str):
+                parts_out.extend(self._format_record_qrs(resp_rec, "Pairing Response"))
+                if isinstance(conf_rec, str) and conf_rec:
+                    parts_out.extend(self._format_record_qrs(conf_rec, "Pairing Confirm"))
             if out_path and isinstance(resp_rec, str) and resp_rec.startswith("AEGIS1:"):
                 saved = export_aegis_file(
                     out_path,
@@ -1278,10 +1366,17 @@ class ChatCliController:
 
         if sub == "import":
             if not rest:
-                return self._add_notice("Usage: /pair import <AEGIS1:|path> [--out <path>]", board_id=bid).text
+                return self._add_notice("Usage: /pair import <AEGIS1:|path> [--qr] [--out <path>]", board_id=bid).text
             out_path = None
-            if len(rest) == 3 and rest[1] == "--out":
-                out_path = rest[2]
+            show_qr = False
+            i = 1
+            while i < len(rest):
+                if rest[i] == "--qr":
+                    show_qr = True
+                elif rest[i] == "--out" and i + 1 < len(rest):
+                    out_path = rest[i + 1]
+                    i += 1
+                i += 1
             try:
                 record = self._load_pairing_record(rest[0])
                 res = _unwrap_result(self.client.pair_import_response(bid, record))
@@ -1291,6 +1386,8 @@ class ChatCliController:
             parts_out = [f"Imported Pairing Response ({self.board_display_name(bid)}):"]
             if conf_rec:
                 parts_out.append(str(conf_rec))
+            if show_qr and isinstance(conf_rec, str):
+                parts_out.extend(self._format_record_qrs(conf_rec, "Pairing Confirm"))
             if out_path and isinstance(conf_rec, str) and conf_rec.startswith("AEGIS1:"):
                 saved = export_aegis_file(
                     out_path,
@@ -1593,6 +1690,59 @@ class ChatCliController:
         self.refresh_flash_status(quiet=True)
         return self._add_notice(f"Flash ({image}, dry_run={dry_run}): {res}").text
 
+    def _cmd_update(self, args: list[str]) -> str:
+        action = "check"
+        repo: str | None = None
+        force = False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok in ("check", "apply", "status"):
+                action = tok
+            elif tok == "--force":
+                force = True
+            elif tok == "--repo" and i + 1 < len(args):
+                repo = args[i + 1]
+                i += 1
+            else:
+                return self._add_notice("Usage: /update [check|apply|status] [--repo OWNER/REPO] [--force]").text
+            i += 1
+
+        try:
+            if action == "status":
+                res = self._raw_request("GET", "/v1/update/status")
+                return self._add_notice(
+                    f"Version: v{res.get('version')} | Mode: {res.get('install_kind')} | "
+                    f"Path: {res.get('executable_path')} | Self-update: {res.get('can_self_update')}"
+                ).text
+            if action == "apply":
+                res = self._raw_request(
+                    "POST",
+                    "/v1/update/apply",
+                    {"repo": repo, "force": force, "restart": False},
+                    timeout_s=90.0,
+                )
+                if res.get("updated"):
+                    return self._add_notice(
+                        f"OTA installed {res.get('tag')} ({str(res.get('sha256', ''))[:12]}...) to "
+                        f"{res.get('installed_path')}. Restart AEGIS-LoRa to use the new version."
+                    ).text
+                return self._add_notice(
+                    f"Already up to date (v{res.get('old_version')}; latest {res.get('tag')})."
+                ).text
+            path = f"/v1/update/check?repo={repo}" if repo else "/v1/update/check"
+            res = self._raw_request("GET", path, timeout_s=20.0)
+            if res.get("update_available"):
+                return self._add_notice(
+                    f"Update available: v{res.get('current_version')} -> {res.get('tag')} "
+                    f"({res.get('release_url')}). Run `/update apply` to install."
+                ).text
+            return self._add_notice(
+                f"Up to date: v{res.get('current_version')} (latest {res.get('tag')})."
+            ).text
+        except Exception as exc:
+            return self._add_notice(f"Update failed: {exc}").text
+
     def _cmd_reboot(self, *, bootsel: bool) -> str:
         bid = self._require_board()
         if not bid:
@@ -1802,6 +1952,29 @@ class ChatCliController:
                             if int(c.get("contact_id", -1)) == int(cid):
                                 c["alias"] = alias
                 self._add_notice(f"Alias updated: #{cid} -> {alias!r}", board_id=board_id, ts_ms=ts_ms)
+            return
+
+        if ev_type == "board_renamed" and board_id:
+            new_lbl = str(data.get("label") or "")
+            with self._lock:
+                for b in self.boards:
+                    if b.get("board_id") == board_id:
+                        b["label"] = new_lbl
+                st = dict(self.board_statuses.get(board_id, {}))
+                if st or new_lbl:
+                    st["label"] = new_lbl
+                    if "firmware_label" in data:
+                        st["firmware_label"] = data["firmware_label"]
+                    self.board_statuses[board_id] = st
+                if board_id == self.active_board_id:
+                    self.status = dict(st)
+            self._add_notice(f"Board {board_id} renamed to {new_lbl!r}", board_id=board_id, ts_ms=ts_ms)
+            return
+
+        if ev_type == "update_progress":
+            stage = str(data.get("stage") or "update")
+            detail = str(data.get("detail") or "")
+            self._add_notice(f"Update [{stage}]: {detail}", board_id=None, ts_ms=ts_ms)
             return
 
 

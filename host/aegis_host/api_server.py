@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import secrets
 import socketserver
+import sys
 import threading
 import time
 from typing import Any
@@ -30,9 +31,15 @@ from .api import AegisApiError, DEFAULT_SOCKET_PATH, DEFAULT_TOKEN_PATH, _unwrap
 from .flasher import BootselDevice, FlashError, discover_bootsel_devices, flash_all, list_bundled_images
 from .serial_link import CommandError, PortBusyError, SerialLink, SerialLinkError, discover_ports
 from .tui import validate_tx_power
+from .updater import UpdateError, apply_ota_update, check_for_update, detect_install_info
 
 ALLOWED_TCP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_HTTP_BODY_BYTES = 16384
+MAX_CUSTOM_BOARD_NAME = 32
+MAX_FIRMWARE_LABEL_BYTES = 16
+BOARD_NAMES_FILENAME = "board_names.json"
+_CTRL_WS_RE = re.compile(r"[\r\n\t]+")
+_MULTI_SPACE_RE = re.compile(r" {2,}")
 EVENT_RING_SIZE = 256
 EVENT_BUS_RING_SIZE = 512
 MESSAGE_RING_SIZE = 500
@@ -64,7 +71,8 @@ _STATIC_MIME_TYPES: dict[str, str] = {
 
 _STATIC_CSP_HEADER = (
     "default-src 'self'; script-src 'self'; "
-    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "media-src 'self' blob:; connect-src 'self'"
 )
 
 
@@ -74,6 +82,36 @@ def _derive_board_id(port: str, realpath: str, by_id: str | None) -> str:
         if match:
             return match.group(1).lower()
     return Path(realpath or port).name
+
+
+def _sanitize_board_name(raw: str) -> str:
+    cleaned = _MULTI_SPACE_RE.sub(" ", _CTRL_WS_RE.sub(" ", raw)).strip()
+    if len(cleaned) > MAX_CUSTOM_BOARD_NAME:
+        raise AegisApiError(
+            400,
+            "BAD_REQUEST",
+            f"Board name must be at most {MAX_CUSTOM_BOARD_NAME} characters",
+        )
+    return cleaned
+
+
+def _truncate_utf8(text: str, max_bytes: int = MAX_FIRMWARE_LABEL_BYTES) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    cut = encoded[:max_bytes]
+    while cut:
+        try:
+            return cut.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return ""
+
+
+def _current_app_version() -> str:
+    from . import __version__
+
+    return __version__
 
 
 class EventBus:
@@ -160,6 +198,7 @@ class ManagedBoard:
     realpath: str = ""
     by_id: str | None = None
     label: str = ""
+    firmware_label: str = ""
     event_bus: EventBus | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     cond: threading.Condition = field(default_factory=threading.Condition)
@@ -333,6 +372,7 @@ class ManagedBoard:
             "realpath": self.realpath,
             "by_id": self.by_id,
             "label": self.label,
+            "firmware_label": self.firmware_label,
             "buffered_events": buffered,
             "last_seq": last_seq,
         }
@@ -359,6 +399,7 @@ class BoardRegistry:
         *,
         timeout_s: float = 15.0,
         event_bus: EventBus | None = None,
+        names_path: str | Path | None = None,
     ) -> None:
         self._timeout_s = timeout_s
         self.event_bus = event_bus or EventBus()
@@ -367,6 +408,87 @@ class BoardRegistry:
         self._port_errors: list[dict[str, str]] = []
         self._stop_event = threading.Event()
         self._poller: threading.Thread | None = None
+        self._names_path: Path | None = Path(names_path) if names_path is not None else None
+        self._custom_names: dict[str, str] = {}
+        if self._names_path is not None:
+            self._load_custom_names_locked()
+
+    def _load_custom_names_locked(self) -> None:
+        if self._names_path is None or not self._names_path.is_file():
+            return
+        try:
+            raw = json.loads(self._names_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        loaded: dict[str, str] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, str):
+                cleaned = _MULTI_SPACE_RE.sub(" ", _CTRL_WS_RE.sub(" ", v)).strip()[:MAX_CUSTOM_BOARD_NAME]
+                if cleaned:
+                    loaded[k] = cleaned
+        self._custom_names = loaded
+
+    def _save_custom_names_locked(self) -> None:
+        if self._names_path is None:
+            return
+        _ensure_private_dir(self._names_path.parent)
+        tmp = self._names_path.parent / f".{self._names_path.name}.{os.getpid()}.tmp"
+        payload = json.dumps(self._custom_names, indent=2, sort_keys=True) + "\n"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, self._names_path)
+        try:
+            os.chmod(self._names_path, 0o600)
+        except OSError:
+            pass
+
+    def configure_names_path(self, path: str | Path) -> None:
+        """Bind a persistent ``board_names.json`` store if not already configured."""
+        with self._guard:
+            if self._names_path is not None:
+                return
+            self._names_path = Path(path)
+            self._load_custom_names_locked()
+            for board in self._boards:
+                custom = self._custom_names.get(board.board_id)
+                if custom:
+                    board.label = custom
+
+    def get_custom_name(self, board_id: str) -> str:
+        with self._guard:
+            return self._custom_names.get(board_id, "")
+
+    def set_custom_name(self, board_ref: str, raw_name: str, *, publish: bool = True) -> dict[str, str]:
+        cleaned = _sanitize_board_name(raw_name)
+        with self._guard:
+            board = self.resolve(board_ref)
+            if cleaned:
+                self._custom_names[board.board_id] = cleaned
+                board.label = cleaned
+            else:
+                self._custom_names.pop(board.board_id, None)
+                board.label = board.firmware_label
+            self._save_custom_names_locked()
+            result = {
+                "board_id": board.board_id,
+                "label": board.label,
+                "firmware_label": board.firmware_label,
+            }
+            boards_snapshot = self.list_boards()
+            errors_snapshot = self.list_port_errors()
+        if publish:
+            self.event_bus.publish("board_renamed", board.board_id, dict(result))
+            self.event_bus.publish(
+                "boards_changed",
+                None,
+                {"boards": boards_snapshot, "port_errors": errors_snapshot},
+            )
+        return result
 
     def list_port_errors(self) -> list[dict[str, str]]:
         with self._guard:
@@ -385,13 +507,15 @@ class BoardRegistry:
         with self._guard:
             if any(b.board_id == board_id for b in self._boards):
                 raise ValueError(f"Duplicate board_id {board_id!r}")
+            custom = self._custom_names.get(board_id, "")
             board = ManagedBoard(
                 board_id=board_id,
                 link=link,
                 port=port or board_id,
                 realpath=realpath or port or board_id,
                 by_id=by_id,
-                label=label,
+                label=custom or label,
+                firmware_label=label,
                 event_bus=self.event_bus,
             )
             self._boards.append(board)
@@ -399,12 +523,15 @@ class BoardRegistry:
 
     def open_ports(self, ports: list[str] | None = None) -> list[dict[str, Any]]:
         if ports is None:
-            # Prune vanished physical /dev/* boards before re-scanning
+            # Prune vanished or re-enumerated physical /dev/* boards before re-scanning
             vanished_ids: list[str] = []
             with self._guard:
                 for b in self._boards:
-                    if b.realpath.startswith("/dev/") and not Path(b.realpath).exists():
-                        vanished_ids.append(b.board_id)
+                    if b.realpath.startswith("/dev/"):
+                        if not Path(b.realpath).exists():
+                            vanished_ids.append(b.board_id)
+                        elif b.port.startswith("/dev/") and Path(b.port).exists() and os.path.realpath(b.port) != b.realpath:
+                            vanished_ids.append(b.board_id)
             for bid in vanished_ids:
                 self.remove(bid)
 
@@ -713,9 +840,16 @@ def _make_handler(
                 board.drain_link_events()
                 result = _unwrap_result(reply)
                 if update_label:
-                    board.label = update_label
+                    board.firmware_label = update_label
                 elif isinstance(result.get("label"), str) and result["label"]:
-                    board.label = result["label"]
+                    board.firmware_label = result["label"]
+                custom = registry.get_custom_name(board.board_id)
+                board.label = custom or board.firmware_label or board.label
+                if cmd == "status" and isinstance(result, dict):
+                    result = dict(result)
+                    result["firmware_label"] = board.firmware_label or str(result.get("label") or "")
+                    if board.label:
+                        result["label"] = board.label
             if clear_sensitive_on_ok:
                 board.clear_sensitive_state()
             if remove_after_ok:
@@ -1067,6 +1201,7 @@ def _make_handler(
                         {
                             "ok": True,
                             "version": "v1",
+                            "app_version": _current_app_version(),
                             "boards": len(registry.list_boards()),
                             "bootsel_count": server_owner.bootsel_count(),
                         },
@@ -1147,6 +1282,59 @@ def _make_handler(
                     self._handle_flash(body)
                     return
 
+                if method == "GET" and path == "/v1/update/status":
+                    info = detect_install_info()
+                    self._send_json(200, {"ok": True, **info})
+                    return
+
+                if method == "GET" and path == "/v1/update/check":
+                    repo_param = qs.get("repo", [None])[0]
+                    try:
+                        res = check_for_update(repo=repo_param)
+                    except UpdateError as exc:
+                        raise AegisApiError(400, "UPDATE_ERROR", str(exc)) from exc
+                    self._send_json(200, res)
+                    return
+
+                if method == "POST" and path == "/v1/update/apply":
+                    body = self._read_json_body()
+                    repo_arg = body.get("repo")
+                    repo_str = str(repo_arg) if isinstance(repo_arg, str) and repo_arg.strip() else None
+                    force = bool(body.get("force", False))
+                    restart = bool(body.get("restart", False))
+
+                    def _on_upd(stage: str, detail: str) -> None:
+                        event_bus.publish(
+                            "update_progress",
+                            None,
+                            {"stage": stage, "detail": detail},
+                        )
+
+                    try:
+                        res = apply_ota_update(
+                            repo=repo_str,
+                            force=force,
+                            on_progress=_on_upd,
+                        )
+                    except UpdateError as exc:
+                        event_bus.publish("update_progress", None, {"stage": "error", "detail": str(exc)})
+                        raise AegisApiError(400, "UPDATE_ERROR", str(exc)) from exc
+
+                    will_restart = (
+                        restart
+                        and bool(res.get("updated"))
+                        and res.get("install_kind") in ("zipapp", "binary")
+                    )
+                    res_out = dict(res)
+                    res_out["restarting"] = will_restart
+                    self._send_json(200, res_out)
+                    if will_restart:
+                        server_owner.schedule_self_restart(
+                            installed_path=str(res["installed_path"]),
+                            install_kind=str(res["install_kind"]),
+                        )
+                    return
+
                 if not path.startswith("/v1/boards/"):
                     self._send_json(404, {"ok": False, "error": "NOT_FOUND", "detail": path})
                     return
@@ -1162,6 +1350,21 @@ def _make_handler(
                 if method == "GET" and tail == ["status"]:
                     res = self._rpc_board(board, "status")
                     self._send_json(200, {"ok": True, "board_id": board.board_id, "result": res})
+                    return
+
+                if method in ("PATCH", "POST") and tail in (["name"], ["label"]):
+                    body = self._read_json_body()
+                    if "name" in body:
+                        raw_name = "" if body["name"] is None else str(body["name"])
+                    elif "label" in body:
+                        raw_name = "" if body["label"] is None else str(body["label"])
+                    else:
+                        raise AegisApiError(400, "BAD_REQUEST", "name field is required")
+                    saved = registry.set_custom_name(board.board_id, raw_name)
+                    self._send_json(
+                        200,
+                        {"ok": True, "board_id": board.board_id, "result": saved},
+                    )
                     return
 
                 if method == "GET" and tail == ["contacts"]:
@@ -1236,21 +1439,30 @@ def _make_handler(
 
                 if method == "POST" and tail == ["provision"]:
                     body = self._read_json_body()
-                    label = str(body.get("label") or "").strip()
+                    label = _sanitize_board_name(str(body.get("label") or ""))
                     pin = str(body.get("pin") or "")
                     if not label or not pin:
                         raise AegisApiError(400, "BAD_REQUEST", "label and pin are required")
                     duress_pin = body.get("duress_pin")
                     relay_while_locked = bool(body.get("relay_while_locked", False))
+                    fw_label = _truncate_utf8(label, MAX_FIRMWARE_LABEL_BYTES) or "aegis-node"
                     res = self._rpc_board(
                         board,
                         "provision",
-                        update_label=label,
-                        label=label,
+                        update_label=fw_label,
+                        label=fw_label,
                         pin=pin,
                         duress_pin=duress_pin,
                         relay_while_locked=relay_while_locked,
                     )
+                    if label != fw_label:
+                        registry.set_custom_name(board.board_id, label)
+                    elif registry.get_custom_name(board.board_id):
+                        registry.set_custom_name(board.board_id, "")
+                    if isinstance(res, dict):
+                        res = dict(res)
+                        res["firmware_label"] = fw_label
+                        res["label"] = board.label or label
                     self._send_json(200, {"ok": True, "board_id": board.board_id, "result": res})
                     return
 
@@ -1487,6 +1699,11 @@ def load_or_create_token(token_file: Path, explicit_token: str | None = None) ->
     """Return explicit token or generate a fresh 256-bit Bearer token written ``0o600``."""
     if explicit_token:
         return explicit_token.strip()
+    preserve = os.environ.pop("AEGIS_PRESERVE_TOKEN", None) == "1"
+    if preserve and token_file.is_file():
+        existing = token_file.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
     _ensure_private_dir(token_file.parent)
     token = secrets.token_hex(32)
     fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1533,6 +1750,8 @@ class AegisApiServer:
         self.socket_path = Path(socket_path) if socket_path is not None else None
         self.token_file = Path(token_file)
         self.token = load_or_create_token(self.token_file, explicit_token=token)
+        if hasattr(registry, "configure_names_path"):
+            registry.configure_names_path(self.token_file.parent / BOARD_NAMES_FILENAME)
         self._explicit_ports = explicit_ports
         self._web_dir = web_dir
         self._serve_bundled_web = serve_bundled_web
@@ -1588,7 +1807,11 @@ class AegisApiServer:
             return
         sig = sorted(d.realpath for d in devs)
         vanished = any(
-            b.realpath.startswith("/dev/") and not Path(b.realpath).exists()
+            b.realpath.startswith("/dev/")
+            and (
+                not Path(b.realpath).exists()
+                or (b.port.startswith("/dev/") and Path(b.port).exists() and os.path.realpath(b.port) != b.realpath)
+            )
             for b in self.registry.snapshot_boards()
         )
         if sig == self._last_serial_sig and not vanished:
@@ -1661,6 +1884,28 @@ class AegisApiServer:
 
         self.registry.start_poller()
         self._start_hotplug()
+
+    def schedule_self_restart(self, *, installed_path: str, install_kind: str) -> None:
+        """Cleanly shut down listeners and re-exec the newly installed OTA binary."""
+
+        def _restart_worker() -> None:
+            time.sleep(0.5)
+            try:
+                self.shutdown()
+                self.registry.close_all()
+            except Exception:
+                pass
+            os.environ["AEGIS_PRESERVE_TOKEN"] = "1"
+            argv_tail = list(sys.argv[1:])
+            if install_kind == "zipapp":
+                cmd = [sys.executable, installed_path, *argv_tail]
+                os.execv(sys.executable, cmd)
+            else:
+                cmd = [installed_path, *argv_tail]
+                os.execv(installed_path, cmd)
+
+        thr = threading.Thread(target=_restart_worker, name="aegis-ota-restart", daemon=True)
+        thr.start()
 
     def serve_forever(self) -> None:
         self.start()
